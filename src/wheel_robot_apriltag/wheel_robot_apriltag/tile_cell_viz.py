@@ -6,13 +6,22 @@ Publishes
   stacker stops as arrows, and the carton slots of the first ``slot_layers``
   layers with their numbers. Slots are in the ``pallet`` frame, so they sit on
   the measured pallet once ``apriltag_tile_localize`` has seen a pallet tag.
-* Static TF ``base_link`` -> ``d435_optical`` and ``front_cam_optical``
-  (the cameras' optical frames from the tag map; the URDF has no camera
-  links), and ``world`` -> ``pallet_map`` (where the map puts the pallet).
-* With ``joint_relay``: ``/isaac_joint_states`` re-stamped with this node's
+* ``/apriltag/robot`` (``MarkerArray``, every 2 s): the chassis footprint on
+  ``base_link`` and each camera's field of view in its optical frame, so the
+  robot and what its cameras cover show without any URDF.
+* Static TF ``base_link`` -> ``d435_frame`` and ``front_frame`` (the cameras'
+  optical frames from the tag map, the same poses the localizer uses; default
+  ``d435_optical`` / ``front_cam_optical``, on the Linkhou robot the driver's
+  ``camera_front``), and ``world`` -> ``pallet_map`` (where the map puts the pallet).
+* With ``joint_relay``: ``joint_states_in`` (Isaac: ``/isaac_joint_states``,
+  real robot: the EAI bridge's ``/joint_states``) re-stamped with this node's
   clock on ``/tile_view/joint_states``, for a ``robot_state_publisher``
-  whose transforms must share a time base with the localizer's.
+  whose transforms must share a time base with the localizer's. With
+  ``urdf_path``, joints the source does not publish (the wheels on the real
+  robot) are added at 0 so the model is complete.
 """
+
+import xml.etree.ElementTree as ET
 
 import math
 
@@ -38,6 +47,27 @@ def _quat(R):
     y = math.copysign(math.sqrt(max(0.0, 1.0 - m[0, 0] + m[1, 1] - m[2, 2])) / 2.0, m[0, 2] - m[2, 0])
     z = math.copysign(math.sqrt(max(0.0, 1.0 - m[0, 0] - m[1, 1] + m[2, 2])) / 2.0, m[1, 0] - m[0, 1])
     return x, y, z, w
+
+
+def _point(x, y, z):
+    from geometry_msgs.msg import Point
+
+    return Point(x=float(x), y=float(y), z=float(z))
+
+
+def _movable_joints(urdf_path):
+    """Non-fixed, non-mimic joints of a URDF file ([] without one)."""
+    if not urdf_path:
+        return []
+    try:
+        root = ET.parse(urdf_path).getroot()
+    except (OSError, ET.ParseError):
+        return []
+    return [
+        joint.attrib["name"]
+        for joint in root.findall("joint")
+        if joint.attrib.get("type") not in ("fixed", None) and joint.find("mimic") is None
+    ]
 
 
 def slots_in_pallet_frame(cell, layers):
@@ -70,30 +100,51 @@ class TileCellViz(Node):
         self.declare_parameter("pallet_frame", "pallet")
         self.declare_parameter("base_frame", "base_link")
         self.declare_parameter("joint_relay", True)
+        self.declare_parameter("joint_states_in", "isaac_joint_states")
+        self.declare_parameter("urdf_path", "")
+        self.declare_parameter("d435_frame", "d435_optical")
+        self.declare_parameter("front_frame", "front_cam_optical")
+        self.declare_parameter("frustum_depth", 1.0)
         path = str(self.get_parameter("map_path").value) or None
         self.map = TileMap(path)
         self.world = str(self.get_parameter("world_frame").value)
         self.pallet = str(self.get_parameter("pallet_frame").value)
+        self.camera_frames = {
+            "d435": str(self.get_parameter("d435_frame").value),
+            "front_cam": str(self.get_parameter("front_frame").value),
+        }
         self.markers = self._build_markers()
+        self.robot_markers = self._build_robot_markers()
         self.marker_pub = self.create_publisher(MarkerArray, "apriltag/cell", 1)
+        self.robot_pub = self.create_publisher(MarkerArray, "apriltag/robot", 1)
+        self.fill_joints = _movable_joints(str(self.get_parameter("urdf_path").value))
         self.static = StaticTransformBroadcaster(self)
         self.static.sendTransform(self._static_transforms())
         if bool(self.get_parameter("joint_relay").value):
             self.joint_pub = self.create_publisher(JointState, "tile_view/joint_states", 10)
-            self.create_subscription(JointState, "isaac_joint_states", self._relay, 10)
+            self.create_subscription(JointState, str(self.get_parameter("joint_states_in").value), self._relay, 10)
         self.create_timer(2.0, self._publish)
         self._publish()
         self.get_logger().info(
-            f"cell markers on /apriltag/cell ({len(self.markers.markers)}), camera frames d435_optical / "
-            f"front_cam_optical, slots of {int(self.get_parameter('slot_layers').value)} layer(s) in '{self.pallet}'"
+            f"cell markers on /apriltag/cell ({len(self.markers.markers)}), chassis + camera views on "
+            f"/apriltag/robot, camera frames {self.camera_frames['d435']} / {self.camera_frames['front_cam']}, "
+            f"slots of {int(self.get_parameter('slot_layers').value)} layer(s) in '{self.pallet}'"
         )
 
     def _relay(self, msg):
         msg.header.stamp = self.get_clock().now().to_msg()
+        missing = [name for name in self.fill_joints if name not in msg.name]
+        if missing:
+            msg.name = list(msg.name) + missing
+            if len(msg.position) == len(msg.name) - len(missing):
+                msg.position = list(msg.position) + [0.0] * len(missing)
+            msg.velocity = []
+            msg.effort = []
         self.joint_pub.publish(msg)
 
     def _publish(self):
         self.marker_pub.publish(self.markers)
+        self.robot_pub.publish(self.robot_markers)
 
     def _static_transforms(self):
         base = str(self.get_parameter("base_frame").value)
@@ -104,7 +155,7 @@ class TileCellViz(Node):
             tf = TransformStamped()
             tf.header.stamp = stamp
             tf.header.frame_id = base
-            tf.child_frame_id = f"{name}_optical"
+            tf.child_frame_id = self.camera_frames[name]
             tf.transform.translation.x, tf.transform.translation.y, tf.transform.translation.z = (
                 float(v) for v in pose[:3, 3]
             )
@@ -145,6 +196,42 @@ class TileCellViz(Node):
         m.text = text
         m.color.r, m.color.g, m.color.b, m.color.a = rgba
         return m
+
+    def _build_robot_markers(self):
+        """Chassis footprint on base_link, and each camera's field of view in its optical frame."""
+        array = MarkerArray()
+        base = str(self.get_parameter("base_frame").value)
+        hx, hy = self.map.half
+        outline = self._marker("chassis", 0, Marker.LINE_STRIP, base)
+        outline.scale.x = 0.015
+        outline.color.r, outline.color.g, outline.color.b, outline.color.a = 0.1, 0.9, 1.0, 1.0
+        z = 0.0
+        for px, py in ((hx, hy), (-hx, hy), (-hx, -hy), (hx, -hy), (hx, hy)):
+            outline.points.append(_point(px, py, z))
+        array.markers.append(outline)
+        arrow = self._marker("chassis", 1, Marker.ARROW, base)
+        arrow.points = [_point(0.0, 0.0, z), _point(hx + 0.12, 0.0, z)]
+        arrow.scale.x, arrow.scale.y, arrow.scale.z = 0.03, 0.07, 0.08
+        arrow.color.r, arrow.color.g, arrow.color.b, arrow.color.a = 0.1, 0.9, 1.0, 1.0
+        array.markers.append(arrow)
+        depth = float(self.get_parameter("frustum_depth").value)
+        for k, (name, color) in enumerate((("d435", (1.0, 0.85, 0.2)), ("front_cam", (1.0, 0.4, 0.8)))):
+            camera = self.map.cameras[name]
+            half_w = math.tan(math.radians(float(camera["hfov_deg"])) / 2.0)
+            vfov = camera.get("vfov_deg")
+            half_h = (math.tan(math.radians(float(vfov)) / 2.0) if vfov
+                      else half_w * float(camera["height"]) / float(camera["width"]))
+            frustum = self._marker("camera_view", k, Marker.LINE_LIST, self.camera_frames[name])
+            frustum.scale.x = 0.008
+            frustum.color.r, frustum.color.g, frustum.color.b, frustum.color.a = (*color, 0.9)
+            corners = [_point(sx * half_w * depth, sy * half_h * depth, depth) for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+            for i in range(4):
+                frustum.points += [_point(0.0, 0.0, 0.0), corners[i], corners[i], corners[(i + 1) % 4]]
+            array.markers.append(frustum)
+            label = self._text("camera_view", 10 + k, (0.0, -0.05, 0.0), name, 0.06, (*color, 1.0),
+                               frame=self.camera_frames[name])
+            array.markers.append(label)
+        return array
 
     def _build_markers(self):
         cell = self.map.cell

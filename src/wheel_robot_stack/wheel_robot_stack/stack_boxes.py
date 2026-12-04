@@ -2695,9 +2695,10 @@ class StackBoxes(CenterPlacementMixin, Node):
             lateral = -sine * error_x + cosine * error_y
             carrying = any(arm.holding for arm in self._arms.values())
 
-            # 【修改点】移除了阻塞式的 _hold_carry_heading() 调用。
-            # 底盘持箱转向时保持手臂收臂姿态不变，以平稳角速度 (turn_cap=0.20) 连续完成转向，
-            # 避免频繁刹停和腕部关节触及 ±1.57 rad 限位。
+            # Blocking _hold_carry_heading() was removed.
+            # While carrying, keep the arms tucked and finish the turn at a
+            # steady rate (turn_cap=0.20). Avoid repeated stops and the wrist
+            # hitting the ±1.57 rad limit.
 
             # A 0.9 rad/s spin yaws the cup faster than the box can follow.
             # The suction constraint breaks at 15 degrees and the box drops.

@@ -9,7 +9,7 @@ Publishes
   /driver/motor/SetMotorCmd  (driver/SetMotorCmd)
   /isaac_joint_states        (JointState, for tile_navigate steer alignment)
 
-Linkhou interface (通用机器人软件接口文档 §2.2):
+Linkhou interface (vendor robot software interface doc, section 2.2):
   wheel: mode 0 speed [m/s]; steer: mode 1 position [rad]
 """
 

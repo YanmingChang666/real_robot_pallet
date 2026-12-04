@@ -7,7 +7,7 @@ Typical:
   ros2 launch wheel_robot_apriltag tile_nav_real.launch.py
   ros2 launch wheel_robot_apriltag tile_nav_real.launch.py navigate:=true goals:="C2@0"
 
-Requires Cyclone DDS to match Linkhou (see vendor 通用机器人软件接口文档):
+Requires Cyclone DDS to match Linkhou (see the vendor robot software interface doc):
   export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 """
 

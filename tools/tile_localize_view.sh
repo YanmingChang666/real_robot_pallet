@@ -24,8 +24,8 @@ echo "  config: $CFG"
 
 # Quick diagnostics (non-fatal)
 timeout 2 ros2 topic hz /apriltag/odom 2>/dev/null | head -2 || \
-  echo "  WARNING: /apriltag/odom 无频率 — 先开 tools/tile_nav_d435.sh 与 D435" >&2
+  echo "  WARNING: /apriltag/odom has no rate — start tools/tile_nav_d435.sh and the D435 first" >&2
 timeout 2 ros2 topic hz /camera/camera/color/image_raw 2>/dev/null | head -2 || \
-  echo "  WARNING: D435 彩色图无数据 — 先用 ros_env_real.sh 启动 rs_launch.py" >&2
+  echo "  WARNING: D435 color image has no data — start rs_launch.py with ros_env_real.sh first" >&2
 
 exec rviz2 -d "$CFG"

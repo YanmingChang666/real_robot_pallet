@@ -4,8 +4,8 @@
   <name>driver</name>
   <version>0.1.0</version>
   <description>
-    Minimal Linkhou (灵猴) driver message interfaces used by the real-robot bridge.
-    Field layout matches 通用机器人软件接口文档 (SetMotorCmd / MotorsData).
+    Minimal Linkhou driver message interfaces used by the real-robot bridge.
+    Field layout matches the vendor robot software interface doc (SetMotorCmd / MotorsData).
     On the robot, prefer the vendor-provided driver package if it is already installed.
   </description>
   <maintainer email="user@todo.todo">user</maintainer>

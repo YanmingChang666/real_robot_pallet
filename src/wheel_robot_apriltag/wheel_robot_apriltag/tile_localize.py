@@ -20,6 +20,10 @@ Outputs
 * ``/apriltag/status``: one JSON line per processed image (tags seen, used,
   rejected and why, filter sigma).
 * ``/apriltag/pallet``: measured pallet centre and yaw.
+* ``/apriltag/seen`` (``MarkerArray``): for each processed image, a line from
+  the camera to every tag it read, labelled with ID and distance. Green: used
+  for the pose. Orange: refused (reason in ``/apriltag/status``). Blue: pallet
+  tag. Grey: before the first fix. Each lasts ``seen_lifetime`` seconds.
 
 No ground truth is read. ``localization_eval`` compares against it separately.
 """
@@ -102,6 +106,7 @@ class TileLocalize(Node):
         # tool frames sit at their real height in RViz and MoveIt.
         self.declare_parameter("base_height", 0.040)
         self.declare_parameter("world_frame", "world")
+        self.declare_parameter("seen_lifetime", 0.6)
         self.declare_parameter("odom_frame", "odom")
         self.declare_parameter("base_frame", "base_link")
 
@@ -136,6 +141,7 @@ class TileLocalize(Node):
         self.status_pub = self.create_publisher(String, "apriltag/status", 10)
         self.pallet_pub = self.create_publisher(PoseStamped, "apriltag/pallet", 10)
         self.marker_pub = self.create_publisher(MarkerArray, "apriltag/tags", 10)
+        self.seen_pub = self.create_publisher(MarkerArray, "apriltag/seen", 10)
         self.tf = TransformBroadcaster(self)
         self.create_subscription(Odometry, str(self.get_parameter("odom_topic").value), self._on_odom, 50)
         def _topic_or_none(raw: str) -> str:
@@ -274,6 +280,7 @@ class TileLocalize(Node):
             }
         )
         self._status(status)
+        self._publish_seen(name, detections, view, odom_pose, used, rejected)
         self._measure_pallet(name, detections, view, odom_pose, msg.header.stamp)
 
     # -- fusion ------------------------------------------------------------------
@@ -371,6 +378,85 @@ class TileLocalize(Node):
             transforms.append(_transform(stamp, frames[1], frames[2], odom_pose))
         transforms.append(_transform(stamp, frames[0], str(self.get_parameter("pallet_frame").value), self.pallet_pose))
         self.tf.sendTransform(transforms)
+
+    def _publish_seen(self, name, detections, view, odom_pose, used, rejected):
+        """Lines from the camera (at its estimated pose) to each tag this image read."""
+        if not detections:
+            return
+        from builtin_interfaces.msg import Duration as DurationMsg
+        from geometry_msgs.msg import Point
+
+        world_frame = str(self.get_parameter("world_frame").value)
+        if self.filter.initialized:
+            world_T_base = _planar_matrix(
+                self.filter.world(odom_pose), z=float(self.get_parameter("base_height").value)
+            )
+            camera = (world_T_base @ view["base_T_camera"])[:3, 3]
+        else:
+            camera = None
+        refused = {tag_id: why for tag_id, why in rejected}
+        lifetime = float(self.get_parameter("seen_lifetime").value)
+        life = DurationMsg(sec=int(lifetime), nanosec=int((lifetime % 1.0) * 1e9))
+        stamp = self.get_clock().now().to_msg()
+        array = MarkerArray()
+        for k, (tag_id, _corners) in enumerate(detections):
+            tag = self.tags.get(tag_id)
+            if tag is None:
+                continue
+            center = np.asarray(tag["center"], float)
+            if tag.get("kind") == "pallet":
+                rgb, state = (0.3, 0.6, 1.0), "pallet"
+            elif camera is None:
+                rgb, state = (0.7, 0.7, 0.7), "seen"
+            elif tag_id in used:
+                rgb, state = (0.2, 1.0, 0.3), "used"
+            else:
+                rgb, state = (1.0, 0.55, 0.1), "refused"
+            ns = f"{name}"
+            box = Marker()
+            box.header.frame_id = world_frame
+            box.header.stamp = stamp
+            box.ns, box.id, box.type, box.action = ns, 2 * k, Marker.CUBE, Marker.ADD
+            box.pose.position.x, box.pose.position.y, box.pose.position.z = (float(v) for v in center)
+            box.pose.orientation.w = 1.0
+            size = float(tag["size"]) * 1.25
+            if tag.get("kind") == "pallet":
+                box.scale.x = box.scale.y = box.scale.z = size
+            else:
+                box.scale.x, box.scale.y, box.scale.z = size, size, 0.01
+            box.color.r, box.color.g, box.color.b, box.color.a = (*rgb, 0.6)
+            box.lifetime = life
+            array.markers.append(box)
+            label = Marker()
+            label.header.frame_id = world_frame
+            label.header.stamp = stamp
+            label.ns, label.id, label.type, label.action = ns, 2 * k + 1, Marker.TEXT_VIEW_FACING, Marker.ADD
+            label.pose.position.x, label.pose.position.y = float(center[0]), float(center[1])
+            label.pose.position.z = float(center[2]) + 0.15
+            label.pose.orientation.w = 1.0
+            label.scale.z = 0.08
+            distance = "" if camera is None else f" {float(np.linalg.norm(center - camera)):.2f} m"
+            label.text = f"{tag_id} {state}{distance}"
+            if tag_id in refused and state == "refused":
+                label.text += f" ({refused[tag_id]})"
+            label.color.r, label.color.g, label.color.b, label.color.a = (*rgb, 1.0)
+            label.lifetime = life
+            array.markers.append(label)
+            if camera is not None:
+                ray = Marker()
+                ray.header.frame_id = world_frame
+                ray.header.stamp = stamp
+                ray.ns, ray.id, ray.type, ray.action = f"{name}_rays", k, Marker.LINE_LIST, Marker.ADD
+                ray.pose.orientation.w = 1.0
+                ray.scale.x = 0.01
+                ray.points = [
+                    Point(x=float(camera[0]), y=float(camera[1]), z=float(camera[2])),
+                    Point(x=float(center[0]), y=float(center[1]), z=float(center[2])),
+                ]
+                ray.color.r, ray.color.g, ray.color.b, ray.color.a = (*rgb, 0.9)
+                ray.lifetime = life
+                array.markers.append(ray)
+        self.seen_pub.publish(array)
 
     def _status(self, status):
         self.status_pub.publish(String(data=json.dumps(status)))

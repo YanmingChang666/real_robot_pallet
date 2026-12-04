@@ -1,0 +1,122 @@
+"""Real-robot RViz: floor tags, the robot, and what each camera reads.
+
+Frames
+    world -> odom -> base_link              (apriltag_tile_localize, tools/tile_nav_real.sh)
+                       base_link -> camera_front, d435_optical   (from the tag map, this launch)
+                       base_link -> arm / torso links            (robot model, when available)
+    world -> pallet, world -> pallet_map
+
+Topics drawn
+    /apriltag/cell   tiles + names, pallet, slots, stops       (this launch)
+    /apriltag/robot  chassis footprint, camera fields of view  (this launch)
+    /apriltag/tags   every printed tag in the map              (localizer)
+    /apriltag/seen   camera -> tag lines per image: green used, orange refused  (localizer)
+    /apriltag/odom, /apriltag/tag_fix, camera images
+
+Robot model: the arm and torso follow the EAI bridge's /joint_states (wheels
+are filled at 0). It needs the robot_description package (URDF + meshes) in
+this workspace; without it the view runs with the chassis footprint only.
+``robot_model:=true`` insists, ``false`` skips, ``auto`` (default) uses it if
+found. ``urdf_path:=/path/robot.urdf`` picks another URDF.
+
+    source tools/ros_env_real.sh
+    tools/tile_nav_real.sh          # localization first
+    tools/tile_view_real.sh         # this view
+
+The camera_front pose comes from the tag map (cameras.front_cam), the same one
+the localizer uses. If tools/sensor_view_real.sh runs too, start it with
+publish_static_tf:=false so there is only one camera_front transform.
+"""
+
+import os
+
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+
+def _robot_urdf(context):
+    explicit = LaunchConfiguration("urdf_path").perform(context).strip()
+    mode = LaunchConfiguration("robot_model").perform(context).strip().lower()
+    if mode == "false":
+        return None, "robot_model:=false"
+    if explicit:
+        if not os.path.isfile(explicit):
+            raise RuntimeError(f"urdf_path {explicit} does not exist")
+        return explicit, f"URDF {explicit}"
+    try:
+        path = os.path.join(get_package_share_directory("robot_description"), "urdf", "wheel_robot", "wheel_robot.urdf")
+    except PackageNotFoundError:
+        path = None
+    if path and os.path.isfile(path):
+        return path, f"URDF {path}"
+    if mode == "true":
+        raise RuntimeError("robot_model:=true but the robot_description package (URDF + meshes) is not installed")
+    return None, "robot_description not installed: chassis footprint only"
+
+
+def _nodes(context, *args, **kwargs):
+    urdf_path, why = _robot_urdf(context)
+    actions = [LogInfo(msg=f"tile_view_real robot model: {why}")]
+    map_path = LaunchConfiguration("map_path").perform(context)
+    if urdf_path:
+        with open(urdf_path) as handle:
+            urdf = handle.read()
+        actions.append(
+            Node(
+                package="robot_state_publisher",
+                executable="robot_state_publisher",
+                name="tile_view_robot_state_publisher",
+                output="log",
+                parameters=[{"robot_description": urdf}],
+                remappings=[("joint_states", "/tile_view/joint_states")],
+            )
+        )
+    actions.append(
+        Node(
+            package="wheel_robot_apriltag",
+            executable="apriltag_tile_cell_viz",
+            output="screen",
+            parameters=[
+                {
+                    "map_path": map_path,
+                    "slot_layers": int(LaunchConfiguration("slot_layers").perform(context)),
+                    "joint_relay": urdf_path is not None,
+                    "joint_states_in": LaunchConfiguration("joint_states_in").perform(context),
+                    "urdf_path": urdf_path or "",
+                    "front_frame": LaunchConfiguration("front_frame").perform(context),
+                    "d435_frame": LaunchConfiguration("d435_frame").perform(context),
+                }
+            ],
+        )
+    )
+    if LaunchConfiguration("rviz").perform(context).lower() == "true":
+        share = get_package_share_directory("wheel_robot_apriltag")
+        actions.append(
+            Node(
+                package="rviz2",
+                executable="rviz2",
+                name="tile_view_real_rviz",
+                arguments=["-d", os.path.join(share, "config", "tile_view_real.rviz")],
+                output="log",
+            )
+        )
+    return actions
+
+
+def generate_launch_description():
+    return LaunchDescription(
+        [
+            DeclareLaunchArgument("map_path", default_value="", description="tag map JSON (tools/tile_view_real.sh passes maps/)"),
+            DeclareLaunchArgument("robot_model", default_value="auto", description="auto | true | false"),
+            DeclareLaunchArgument("urdf_path", default_value=""),
+            DeclareLaunchArgument("joint_states_in", default_value="/joint_states", description="EAI bridge joint states"),
+            DeclareLaunchArgument("front_frame", default_value="camera_front", description="frame_id of the chassis camera images"),
+            DeclareLaunchArgument("d435_frame", default_value="d435_optical"),
+            DeclareLaunchArgument("slot_layers", default_value="1"),
+            DeclareLaunchArgument("rviz", default_value="true"),
+            OpaqueFunction(function=_nodes),
+        ]
+    )
