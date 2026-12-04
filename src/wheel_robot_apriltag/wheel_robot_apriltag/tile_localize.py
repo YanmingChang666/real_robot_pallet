@@ -1,0 +1,472 @@
+"""Chassis pose on the tile floor: wheel odometry corrected by the printed AprilTags.
+
+Inputs
+* ``/odom`` (``wheel_odometry``): smooth, fast, drifts with distance.
+* Head D435 and chassis ``front_cam`` images: floor tags (IDs 100..) give
+  the chassis pose, pallet tags (300..) give the pallet pose.
+
+Outputs
+* ``/apriltag/odom`` (``world`` -> ``base_link``) at the odometry rate, with
+  the filter's covariance. This is the pose the navigator drives on.
+* TF ``world`` -> ``odom`` (the correction), and with ``publish_odom_tf``
+  also ``odom`` -> ``base_link`` (else ``wheel_odometry`` publishes it).
+* TF ``world`` -> ``pallet``: the pallet centre on the floor, yaw along the
+  pallet's +X edge. The map's pose until a pallet tag is measured, then the
+  measured one. Arm targets given in ``pallet`` follow the real pallet.
+* Transforms are stamped with this node's clock (``tf_stamp: now``), like
+  ``ground_truth_tf.py`` and MoveIt's ``/joint_states``, so the base chain
+  and the arm links share one time base. ``message`` keeps Isaac's stamps.
+* ``/apriltag/tag_fix``: each accepted image's tag-only chassis pose.
+* ``/apriltag/status``: one JSON line per processed image (tags seen, used,
+  rejected and why, filter sigma).
+* ``/apriltag/pallet``: measured pallet centre and yaw.
+
+No ground truth is read. ``localization_eval`` compares against it separately.
+"""
+
+import json
+import math
+import time
+
+import numpy as np
+import rclpy
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped
+from nav_msgs.msg import Odometry
+from rclpy.node import Node
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import CameraInfo, Image
+from std_msgs.msg import String
+from tf2_ros import TransformBroadcaster
+from visualization_msgs.msg import Marker, MarkerArray
+
+from wheel_robot_apriltag.localize import _gray
+from wheel_robot_apriltag.tag_fusion import (
+    Detector,
+    OdomBuffer,
+    OdomCorrection,
+    camera_in_base,
+    compose,
+    consistent,
+    default_intrinsics,
+    measure_floor,
+    measurement_noise,
+    solve_tag,
+    tag_in_world,
+    wrap,
+)
+from wheel_robot_apriltag.tile_map import TileMap
+
+
+def _stamp_seconds(stamp):
+    return float(stamp.sec) + float(stamp.nanosec) * 1e-9
+
+
+def _yaw_of(q):
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+def _planar_matrix(pose, z=0.0):
+    x, y, yaw = pose
+    m = np.eye(4)
+    m[0, 0], m[0, 1], m[1, 0], m[1, 1] = math.cos(yaw), -math.sin(yaw), math.sin(yaw), math.cos(yaw)
+    m[0, 3], m[1, 3], m[2, 3] = x, y, z
+    return m
+
+
+class TileLocalize(Node):
+    def __init__(self):
+        super().__init__("apriltag_tile_localize")
+        self.declare_parameter("map_path", "")
+        self.declare_parameter("odom_topic", "/controller/odom")
+        # Linkhou real names; empty string skips that camera / CameraInfo subscription.
+        self.declare_parameter("front_image", "/driver/camera/camera_front/image/Data")
+        self.declare_parameter("front_info", "")
+        self.declare_parameter("d435_image", "")
+        self.declare_parameter("d435_info", "")
+        # Isaac 6.2's camera helper publishes upright images (checked on the 1x1
+        # scene: tags decode only unflipped), like a real driver. Kept for setups
+        # whose images arrive upside down.
+        self.declare_parameter("flip_vertical", False)
+        self.declare_parameter("max_tag_distance", 2.6)
+        self.declare_parameter("max_reprojection_px", 2.0)
+        self.declare_parameter("max_rate", 10.0)  # images per second per camera
+        # "tags": start from the first good tag view; or a stop name / "x,y,yaw_deg".
+        self.declare_parameter("init", "tags")
+        self.declare_parameter("publish_tf", True)
+        self.declare_parameter("publish_odom_tf", False)
+        self.declare_parameter("tf_stamp", "now")  # "now" or "message"
+        self.declare_parameter("pallet_frame", "pallet")
+        # base_link above the floor: wheel radius 0.070 m, axle 0.030 m above
+        # base_link (URDF wheel_turn z 0.168, wheel_run z -0.138). Isaac's
+        # ground truth agrees (0.040). world -> odom carries it, so the arm and
+        # tool frames sit at their real height in RViz and MoveIt.
+        self.declare_parameter("base_height", 0.040)
+        self.declare_parameter("world_frame", "world")
+        self.declare_parameter("odom_frame", "odom")
+        self.declare_parameter("base_frame", "base_link")
+
+        path = str(self.get_parameter("map_path").value) or None
+        self.map = TileMap(path)
+        self.tags = self.map.tags
+        self.views = {}
+        for name in ("d435", "front_cam"):
+            camera = self.map.cameras[name]
+            self.views[name] = {
+                "base_T_camera": camera_in_base(camera),
+                "K": default_intrinsics(camera),
+                "D": None,
+                "last": 0.0,
+                "from_info": False,
+                "size": None,
+                "map_camera": camera,
+            }
+        self.detector = Detector()
+        self.filter = OdomCorrection()
+        self.buffer = OdomBuffer(seconds=3.0)
+        self.last_odom = None  # (stamp msg, pose, twist)
+        self.prev_odom_pose = None
+        self.fix_count = 0
+        self.pallet_pose = (0.0, 0.0, 0.0)  # the map's pallet: centre on the origin
+        self.pallet_measured = False
+        self.init_text = str(self.get_parameter("init").value).strip()
+
+        sensor = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
+        self.odom_pub = self.create_publisher(Odometry, "apriltag/odom", 10)
+        self.fix_pub = self.create_publisher(PoseWithCovarianceStamped, "apriltag/tag_fix", 10)
+        self.status_pub = self.create_publisher(String, "apriltag/status", 10)
+        self.pallet_pub = self.create_publisher(PoseStamped, "apriltag/pallet", 10)
+        self.marker_pub = self.create_publisher(MarkerArray, "apriltag/tags", 10)
+        self.tf = TransformBroadcaster(self)
+        self.create_subscription(Odometry, str(self.get_parameter("odom_topic").value), self._on_odom, 50)
+        def _topic_or_none(raw: str) -> str:
+            # ros2 launch rejects bare `name:=`; scripts pass none/-/off to disable.
+            t = str(raw).strip()
+            if t.lower() in ("", "none", "null", "off", "disabled", "-"):
+                return ""
+            return t
+
+        for name, image_param, info_param in (("d435", "d435_image", "d435_info"), ("front_cam", "front_image", "front_info")):
+            image_topic = _topic_or_none(self.get_parameter(image_param).value)
+            info_topic = _topic_or_none(self.get_parameter(info_param).value)
+            if not image_topic:
+                self.get_logger().info(f"{name}: image topic empty, subscription skipped")
+                continue
+            self.create_subscription(Image, image_topic, lambda m, n=name: self._on_image(n, m), sensor)
+            if info_topic:
+                self.create_subscription(
+                    CameraInfo, info_topic, lambda m, n=name: self._on_info(n, m), sensor
+                )
+            else:
+                self.get_logger().warn(
+                    f"{name}: no CameraInfo ({info_param} empty); using map default K, "
+                    "scaled to the first image size"
+                )
+        self.create_timer(2.0, self._publish_markers)
+        self.create_timer(2.0, self._check_publishers)
+        self.get_logger().info(
+            f"tag map {self.map.path.name}: {sum(1 for t in self.tags.values() if t['kind'] != 'pallet')} floor tags, "
+            f"{sum(1 for t in self.tags.values() if t['kind'] == 'pallet')} pallet tags; init={self.init_text}"
+        )
+
+    def _check_publishers(self):
+        """Two odometry sources interleave two origins in the buffer and wreck the fix."""
+        odom_topic = str(self.get_parameter("odom_topic").value)
+        sources = self.count_publishers(odom_topic)
+        if sources > 1:
+            self.get_logger().error(
+                f"{sources} publishers on {odom_topic}: another wheel_odometry is running "
+                "(a second tile_nav launch?). Stop it; localization is unreliable until then.",
+                throttle_duration_sec=5.0,
+            )
+        others = self.count_publishers("apriltag/odom") - 1
+        if others > 0:
+            self.get_logger().error(
+                f"{others} other publisher(s) on /apriltag/odom (another localizer?). Stop them.",
+                throttle_duration_sec=5.0,
+            )
+
+    # -- inputs ------------------------------------------------------------------
+
+    def _on_info(self, name, msg):
+        if msg.k[0] > 1.0 and msg.k[4] > 1.0:
+            view = self.views[name]
+            view["K"] = np.array(msg.k, float).reshape(3, 3)
+            view["D"] = np.array(msg.d, float) if len(msg.d) in (4, 5, 8, 12, 14) and any(msg.d) else None
+            view["from_info"] = True
+
+    def _on_odom(self, msg):
+        p = msg.pose.pose
+        pose = (p.position.x, p.position.y, _yaw_of(p.orientation))
+        t = _stamp_seconds(msg.header.stamp)
+        self.buffer.add(t, pose)
+        if self.prev_odom_pose is not None:
+            moved = math.hypot(pose[0] - self.prev_odom_pose[0], pose[1] - self.prev_odom_pose[1])
+            self.filter.grow(moved, wrap(pose[2] - self.prev_odom_pose[2]))
+        self.prev_odom_pose = pose
+        self.last_odom = (msg.header.stamp, pose, msg.twist.twist)
+        if not self.filter.initialized and self.init_text != "tags":
+            self._init_from_text(pose)
+        if self.filter.initialized:
+            self._publish(msg.header.stamp, pose, msg.twist.twist)
+
+    def _init_from_text(self, odom_pose):
+        try:
+            goal = self.map.parse_goal(self.init_text)
+        except ValueError as error:
+            self.get_logger().error(f"init: {error}; waiting for tags instead")
+            self.init_text = "tags"
+            return
+        yaw = goal.yaw if goal.yaw is not None else 0.0
+        self.filter.reset((goal.x, goal.y, yaw), odom_pose, sigma_xy=0.05, sigma_yaw=math.radians(5.0))
+        self.get_logger().info(f"initial pose from '{goal.name}': ({goal.x:.3f}, {goal.y:.3f}) yaw {math.degrees(yaw):.1f} deg")
+
+    def _on_image(self, name, msg):
+        view = self.views[name]
+        now = time.monotonic()
+        rate = float(self.get_parameter("max_rate").value)
+        if rate > 0 and now - view["last"] < 1.0 / rate:
+            return
+        view["last"] = now
+        gray = _gray(msg)
+        if gray is None:
+            return
+        if bool(self.get_parameter("flip_vertical").value):
+            gray = np.ascontiguousarray(gray[::-1])
+        height, width = gray.shape[:2]
+        if view["size"] != (width, height):
+            view["size"] = (width, height)
+            if not view["from_info"]:
+                camera = dict(view["map_camera"])
+                camera["width"], camera["height"] = float(width), float(height)
+                view["K"] = default_intrinsics(camera)
+                self.get_logger().info(
+                    f"{name}: default K for {width}x{height} (no CameraInfo yet)",
+                    throttle_duration_sec=30.0,
+                )
+        detections = self.detector.detect(gray)
+        t = _stamp_seconds(msg.header.stamp)
+        odom_pose = self.buffer.at(t)
+        status = {"camera": name, "seen": sorted(i for i, _ in detections)}
+        if odom_pose is None:
+            status["skipped"] = "no odometry at the image time"
+            self._status(status)
+            return
+        accepted, rejected = measure_floor(
+            detections,
+            self.tags,
+            view["K"],
+            view["base_T_camera"],
+            view["D"],
+            max_distance=float(self.get_parameter("max_tag_distance").value),
+            max_error_px=float(self.get_parameter("max_reprojection_px").value),
+        )
+        kept, dropped = consistent(accepted)
+        rejected += [(m.tag_id, "disagrees with the other tags") for m in dropped]
+        used = []
+        if kept:
+            used = self._fuse(kept, odom_pose, msg.header.stamp, rejected)
+        status.update(
+            {
+                "used": used,
+                "rejected": [f"{i}: {why}" for i, why in rejected],
+                "sigma_cm": round(self.filter.sigma()[0] * 100, 2) if self.filter.initialized else None,
+                "sigma_deg": round(math.degrees(self.filter.sigma()[1]), 2) if self.filter.initialized else None,
+            }
+        )
+        self._status(status)
+        self._measure_pallet(name, detections, view, odom_pose, msg.header.stamp)
+
+    # -- fusion ------------------------------------------------------------------
+
+    def _fuse(self, kept, odom_pose, stamp, rejected):
+        if not self.filter.initialized:
+            nearest = min(kept, key=lambda m: m.distance)
+            if len(kept) < 2 and nearest.distance > 2.0:
+                rejected.append((nearest.tag_id, "first fix needs 2 tags or one within 2 m"))
+                return []
+            sigma_xy, sigma_yaw = measurement_noise(nearest.distance)
+            self.filter.reset(nearest.pose, odom_pose, sigma_xy, sigma_yaw)
+            for m in kept:
+                if m is not nearest:
+                    self.filter.update(m.pose, odom_pose, *measurement_noise(m.distance), gate=False)
+            self.get_logger().info(
+                f"localized from tags {[m.tag_id for m in kept]}: "
+                f"({self.filter.world(odom_pose)[0]:.3f}, {self.filter.world(odom_pose)[1]:.3f})"
+            )
+            self._publish_fix(kept, odom_pose, stamp)
+            return [m.tag_id for m in kept]
+        used = []
+        for m in sorted(kept, key=lambda m: m.distance):
+            ok, nis = self.filter.update(m.pose, odom_pose, *measurement_noise(m.distance))
+            if ok:
+                used.append(m.tag_id)
+            else:
+                rejected.append((m.tag_id, f"outside the expected error (NIS {nis:.0f})"))
+        # Many frames in a row with agreeing tags that the filter refuses:
+        # the wheels slipped far more than modelled. Start again from the tags.
+        if not used and len(kept) >= 2 and self.filter.rejected_in_row >= 15:
+            nearest = min(kept, key=lambda m: m.distance)
+            self.filter.reset(nearest.pose, odom_pose, *measurement_noise(nearest.distance))
+            self.get_logger().warn(f"re-localized from tags {[m.tag_id for m in kept]} after 15 refused frames")
+            used = [m.tag_id for m in kept]
+        if used:
+            self._publish_fix([m for m in kept if m.tag_id in used], odom_pose, stamp)
+        return used
+
+    def _publish_fix(self, measurements, odom_pose, stamp):
+        self.fix_count += 1
+        weights = [1.0 / measurement_noise(m.distance)[0] ** 2 for m in measurements]
+        total = sum(weights)
+        x = sum(w * m.pose[0] for w, m in zip(weights, measurements)) / total
+        y = sum(w * m.pose[1] for w, m in zip(weights, measurements)) / total
+        yaw = math.atan2(
+            sum(w * math.sin(m.pose[2]) for w, m in zip(weights, measurements)),
+            sum(w * math.cos(m.pose[2]) for w, m in zip(weights, measurements)),
+        )
+        msg = PoseWithCovarianceStamped()
+        msg.header.stamp = stamp
+        msg.header.frame_id = str(self.get_parameter("world_frame").value)
+        msg.pose.pose.position.x = x
+        msg.pose.pose.position.y = y
+        msg.pose.pose.orientation.z = math.sin(yaw / 2.0)
+        msg.pose.pose.orientation.w = math.cos(yaw / 2.0)
+        var = 1.0 / total
+        msg.pose.covariance[0] = var
+        msg.pose.covariance[7] = var
+        msg.pose.covariance[35] = min(measurement_noise(m.distance)[1] for m in measurements) ** 2
+        self.fix_pub.publish(msg)
+
+    # -- outputs -----------------------------------------------------------------
+
+    def _publish(self, stamp, odom_pose, twist):
+        world = self.filter.world(odom_pose)
+        frames = (
+            str(self.get_parameter("world_frame").value),
+            str(self.get_parameter("odom_frame").value),
+            str(self.get_parameter("base_frame").value),
+        )
+        out = Odometry()
+        out.header.stamp = stamp
+        out.header.frame_id = frames[0]
+        out.child_frame_id = frames[2]
+        out.pose.pose.position.x = world[0]
+        out.pose.pose.position.y = world[1]
+        out.pose.pose.orientation.z = math.sin(world[2] / 2.0)
+        out.pose.pose.orientation.w = math.cos(world[2] / 2.0)
+        P = self.filter.P
+        out.pose.covariance[0] = float(P[0, 0])
+        out.pose.covariance[1] = float(P[0, 1])
+        out.pose.covariance[6] = float(P[1, 0])
+        out.pose.covariance[7] = float(P[1, 1])
+        out.pose.covariance[35] = float(P[2, 2])
+        out.twist.twist = twist
+        self.odom_pub.publish(out)
+        if not bool(self.get_parameter("publish_tf").value):
+            return
+        if str(self.get_parameter("tf_stamp").value) == "now":
+            stamp = self.get_clock().now().to_msg()
+        base_height = float(self.get_parameter("base_height").value)
+        transforms = [_transform(stamp, frames[0], frames[1], self.filter.C, z=base_height)]
+        if bool(self.get_parameter("publish_odom_tf").value):
+            transforms.append(_transform(stamp, frames[1], frames[2], odom_pose))
+        transforms.append(_transform(stamp, frames[0], str(self.get_parameter("pallet_frame").value), self.pallet_pose))
+        self.tf.sendTransform(transforms)
+
+    def _status(self, status):
+        self.status_pub.publish(String(data=json.dumps(status)))
+
+    def _measure_pallet(self, name, detections, view, odom_pose, stamp):
+        if not self.filter.initialized:
+            return
+        world_T_base = _planar_matrix(self.filter.world(odom_pose), z=float(self.get_parameter("base_height").value))
+        offsets = []
+        for tag_id, corners in detections:
+            tag = self.tags.get(tag_id)
+            if tag is None or tag.get("kind") != "pallet":
+                continue
+            solved = solve_tag(corners, tag["size"], view["K"], view["D"])
+            if solved is None or solved[1] > 2.0 or np.linalg.norm(solved[0][:3, 3]) > 1.5:
+                continue
+            measured = world_T_base @ view["base_T_camera"] @ solved[0]
+            # The map puts the pallet centre on the origin with yaw 0; this is where it really is.
+            offset = measured @ np.linalg.inv(tag_in_world(tag))
+            offsets.append((float(offset[0, 3]), float(offset[1, 3]), math.atan2(offset[1, 0], offset[0, 0])))
+        if not offsets:
+            return
+        x = sum(o[0] for o in offsets) / len(offsets)
+        y = sum(o[1] for o in offsets) / len(offsets)
+        yaw = math.atan2(sum(math.sin(o[2]) for o in offsets), sum(math.cos(o[2]) for o in offsets))
+        msg = PoseStamped()
+        msg.header.stamp = stamp
+        msg.header.frame_id = str(self.get_parameter("world_frame").value)
+        msg.pose.position.x = x
+        msg.pose.position.y = y
+        msg.pose.orientation.z = math.sin(yaw / 2.0)
+        msg.pose.orientation.w = math.cos(yaw / 2.0)
+        self.pallet_pub.publish(msg)
+        self.pallet_pose = (x, y, yaw)
+        if not self.pallet_measured:
+            self.pallet_measured = True
+            self.get_logger().info("TF world -> pallet now follows the measured pallet")
+        self.get_logger().info(
+            f"pallet seen by {name}: centre ({x * 100:+.1f}, {y * 100:+.1f}) cm from the map, yaw {math.degrees(yaw):+.1f} deg",
+            throttle_duration_sec=3.0,
+        )
+
+    def _publish_markers(self):
+        array = MarkerArray()
+        stamp = self.get_clock().now().to_msg()
+        for index, tag in enumerate(self.tags.values()):
+            marker = Marker()
+            marker.header.frame_id = str(self.get_parameter("world_frame").value)
+            marker.header.stamp = stamp
+            marker.ns = "apriltag"
+            marker.id = index
+            marker.type = Marker.CUBE
+            marker.action = Marker.ADD
+            m = tag_in_world(tag)
+            marker.pose.position.x, marker.pose.position.y, marker.pose.position.z = (float(v) for v in m[:3, 3])
+            yaw = math.atan2(m[1, 0], m[0, 0])
+            marker.pose.orientation.z = math.sin(yaw / 2.0)
+            marker.pose.orientation.w = math.cos(yaw / 2.0)
+            size = float(tag["size"])
+            if tag["kind"] == "pallet":
+                # Marker x is the tag's right axis; y is the (horizontal) normal; z is up.
+                marker.scale.x, marker.scale.y, marker.scale.z = size, 0.01, size
+                marker.color.r, marker.color.g, marker.color.b = 0.95, 0.55, 0.1
+            else:
+                marker.scale.x, marker.scale.y, marker.scale.z = size, size, 0.005
+                marker.color.r, marker.color.g, marker.color.b = 0.1, 0.1, 0.1
+            marker.color.a = 0.9
+            array.markers.append(marker)
+        self.marker_pub.publish(array)
+
+
+def _transform(stamp, parent, child, pose, z=0.0):
+    tf = TransformStamped()
+    tf.header.stamp = stamp
+    tf.header.frame_id = parent
+    tf.child_frame_id = child
+    tf.transform.translation.x = float(pose[0])
+    tf.transform.translation.y = float(pose[1])
+    tf.transform.translation.z = float(z)
+    tf.transform.rotation.z = math.sin(pose[2] / 2.0)
+    tf.transform.rotation.w = math.cos(pose[2] / 2.0)
+    return tf
+
+
+def main():
+    rclpy.init()
+    node = TileLocalize()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,406 @@
+"""Drive the palletizing stops from the AprilTag pose.
+
+The chassis moves in straight world-X or world-Y lines and does not yaw on
+the way. At the stop it rotates in place so +X faces the pallet. The pickup
+stop faces the stand instead. Arms and suction are not commanded.
+"""
+
+import math
+import time
+
+import rclpy
+from geometry_msgs.msg import PoseStamped, Twist
+from nav_msgs.msg import Odometry, Path
+from rclpy.duration import Duration
+from rclpy.node import Node
+from sensor_msgs.msg import JointState
+
+from wheel_robot_nav.kinematics import MODULES, steer_error, twist_to_wheels
+from wheel_robot_stack.pattern import (
+    NoBasePose,
+    _footprint_gap,
+    _keep_out_rects,
+    base_is_clear,
+)
+
+from wheel_robot_apriltag.motion import finish_step, holonomic_twist, wrap
+from wheel_robot_apriltag.waypoints import tour, translate_leg
+
+
+class AprilTagNavigate(Node):
+    def __init__(self):
+        super().__init__("apriltag_navigate")
+        self.declare_parameter("max_boxes", 18)
+        self.declare_parameter("execute", True)
+        self.declare_parameter("route", "slots")
+        self.declare_parameter("include_grid", True)
+        self.declare_parameter("dwell", 1.0)
+        self.declare_parameter("pos_tol", 0.03)
+        self.declare_parameter("yaw_tol", 0.05)
+        self.pose = None
+        self.pose_time = None
+        self.wheel_state = None
+        self.steer_hold = [0.0, 0.0, 0.0, 0.0]
+        # Staged navigation sets this so Nav2's swerve node stays the only
+        # wheel publisher. Direct joint commands would fight /cmd_vel.
+        self.via_cmd_vel = False
+        self.cmd_pub = None
+        self.steer_pub = self.create_publisher(JointState, "isaac_wheel_steer", 10)
+        self.drive_pub = self.create_publisher(JointState, "isaac_wheel_drive", 10)
+        self.path_pub = self.create_publisher(Path, "apriltag/path", 10)
+        self.goal_pub = self.create_publisher(PoseStamped, "apriltag/goal", 10)
+        self.arrived_pub = self.create_publisher(PoseStamped, "apriltag/arrived", 10)
+        self.create_subscription(Odometry, "apriltag/odom", self._on_odom, 10)
+        self.create_subscription(JointState, "isaac_joint_states", self._on_wheels, 10)
+
+    def _on_odom(self, msg):
+        quat = msg.pose.pose.orientation
+        yaw = math.atan2(2.0 * quat.w * quat.z, 1.0 - 2.0 * quat.z * quat.z)
+        self.pose = (msg.pose.pose.position.x, msg.pose.pose.position.y, yaw)
+        self.pose_time = self.get_clock().now()
+
+    def _on_wheels(self, msg):
+        self.wheel_state = msg
+
+    def sleep(self, seconds):
+        end = self.get_clock().now() + Duration(seconds=seconds)
+        while rclpy.ok() and self.get_clock().now() < end:
+            rclpy.spin_once(self, timeout_sec=0.05)
+
+    def run(self):
+        try:
+            stops = self._stops()
+        except NoBasePose as error:
+            self.get_logger().error(str(error))
+            return
+        self._log_stops(stops)
+        self._publish_path(stops)
+        if not bool(self.get_parameter("execute").value):
+            self.get_logger().info("execute:=false, publishing the route only; the chassis stays still")
+            self.sleep(0.3)
+            self._publish_path(stops)
+            return
+        if not self._wait_pose(8.0):
+            self.get_logger().error(
+                "No /apriltag/odom within 8 s. Press Play on wheel_robot_floor_tags.usda and start apriltag_printed_localize."
+            )
+            return
+        x, y, yaw = self.pose
+        self.get_logger().info(f"Starting at ({x:.2f}, {y:.2f}) yaw {yaw:.2f}. Translate first, then yaw in place.")
+        for stop in stops:
+            if str(self.get_parameter("route").value) == "printed":
+                where = stop.name
+            else:
+                where = "pickup" if stop.slot < 0 else f"layer {stop.layer + 1} slot {stop.slot}"
+            self.get_logger().info(
+                f"Driving to {where} ({stop.x:.2f}, {stop.y:.2f}), yaw {stop.yaw:.2f} after arrival"
+            )
+            self.goal_pub.publish(self._stamp((stop.x, stop.y, stop.yaw)))
+            if not self._go(stop):
+                self._stop_wheels()
+                self.get_logger().error(f"Did not reach {where} ({stop.x:.3f}, {stop.y:.3f}) yaw {stop.yaw:.3f}")
+                return
+            self.arrived_pub.publish(self._stamp((stop.x, stop.y, stop.yaw)))
+            base_x, base_y, base_yaw = self.pose
+            self.get_logger().info(
+                f"Arrived at {where}. Goal ({stop.x:.3f}, {stop.y:.3f}) yaw {stop.yaw:.3f},"
+                f"measured ({base_x:.3f}, {base_y:.3f}) yaw {base_yaw:.3f}"
+            )
+            self.sleep(float(self.get_parameter("dwell").value))
+        self._stop_wheels()
+        self.get_logger().info("All stops are done. Back at the pickup.")
+
+    def _stops(self):
+        route = str(self.get_parameter("route").value)
+        limit = int(self.get_parameter("max_boxes").value)
+        if route == "printed":
+            from wheel_robot_apriltag.printed import printed_tour
+
+            return printed_tour(
+                include_grid=bool(self.get_parameter("include_grid").value),
+                limit=max(0, limit),
+            )
+        count = limit if limit > 0 else 18
+        return tour(count)
+
+    def _log_stops(self, stops):
+        self.get_logger().info(f"{len(stops)} stops. No yaw while translating; yaw only after stopping.")
+        for stop in stops:
+            kind = "facing the pickup" if stop.slot < 0 else "facing the pallet"
+            self.get_logger().info(
+                f"{stop.name} ({stop.x:.3f}, {stop.y:.3f}) yaw {stop.yaw:.3f}, {kind}"
+            )
+
+    def _publish_path(self, stops):
+        path = Path()
+        path.header.frame_id = "world"
+        path.header.stamp = self.get_clock().now().to_msg()
+        cursor = self.pose if self.pose is not None else (stops[-1].x, stops[-1].y, stops[-1].yaw)
+        path.poses.append(self._stamp(cursor))
+        for stop in stops:
+            try:
+                points = translate_leg(cursor, stop)
+            except NoBasePose:
+                points = [(stop.x, stop.y, cursor[2])]
+            for point in points:
+                path.poses.append(self._stamp(point))
+            path.poses.append(self._stamp((stop.x, stop.y, stop.yaw)))
+            cursor = (stop.x, stop.y, stop.yaw)
+        self.path_pub.publish(path)
+
+    def _stamp(self, point):
+        pose = PoseStamped()
+        pose.header.frame_id = "world"
+        pose.pose.position.x = float(point[0])
+        pose.pose.position.y = float(point[1])
+        pose.pose.orientation.z = math.sin(float(point[2]) / 2.0)
+        pose.pose.orientation.w = math.cos(float(point[2]) / 2.0)
+        return pose
+
+    def _wait_pose(self, seconds):
+        # Discovery takes wall time. The sim clock is several times realtime,
+        # so an 8 s sim budget expired before /apriltag/odom was matched.
+        end = time.monotonic() + seconds
+        while rclpy.ok() and time.monotonic() < end:
+            if self.pose is not None:
+                return True
+            rclpy.spin_once(self, timeout_sec=0.05)
+        return self.pose is not None
+
+    def _pose_fresh(self):
+        if self.pose is None or self.pose_time is None:
+            return False
+        return (self.get_clock().now() - self.pose_time).nanoseconds < 0.5e9
+
+    def _go(self, stop):
+        if not self._translate(stop):
+            return False
+        return self._drive(stop.x, stop.y, stop.yaw, stop.yaw, turning=True)
+
+    def _translate(self, stop):
+        if self.pose is None:
+            return False
+        start = _relax(self.pose)
+        try:
+            points = translate_leg(start, stop)
+        except NoBasePose:
+            self.get_logger().info("Blocked at the current heading. Yaw to the pickup heading, then translate.")
+            if abs(wrap(self.pose[2])) > 0.08 and not self._drive(
+                self.pose[0], self.pose[1], 0.0, 0.0, turning=True
+            ):
+                return False
+            start = _relax(self.pose)
+            try:
+                points = translate_leg(start, stop)
+            except NoBasePose as error:
+                self.get_logger().error(str(error))
+                return False
+        for point in points:
+            if not self._drive(point[0], point[1], point[2], point[2], turning=False):
+                return False
+        return True
+
+    def _drive(self, x, y, yaw, travel_yaw, turning):
+        pos_tol = float(self.get_parameter("pos_tol").value)
+        yaw_tol = float(self.get_parameter("yaw_tol").value)
+        if not self._pose_fresh():
+            self.sleep(0.2)
+        if self.pose is None:
+            self.get_logger().error("No AprilTag pose, cannot drive")
+            return False
+        distance = math.hypot(x - self.pose[0], y - self.pose[1])
+        yaw_error = abs(wrap(yaw - self.pose[2]))
+        budget = min(90.0, max(15.0, distance / 0.35 + yaw_error / 0.4 + 8.0))
+        deadline = self.get_clock().now() + Duration(seconds=budget)
+        settled = 0
+        settle_yaw = None
+        hold = list(self.steer_hold)
+        still_pose = None
+        still_since = None
+        steer_pause = 0.0
+        phase = "slide"
+        last_report = self.get_clock().now()
+        goal = (float(x), float(y), float(yaw))
+        while rclpy.ok() and self.get_clock().now() < deadline:
+            if not self._pose_fresh():
+                self._send(hold, [0.0, 0.0, 0.0, 0.0])
+                self.sleep(0.05)
+                continue
+            base_x, base_y, base_yaw = self.pose
+            if turning:
+                forward, lateral, turn, phase = finish_step(
+                    self.pose, goal, phase, pos_tol=pos_tol, yaw_tol=yaw_tol
+                )
+                done = phase == "done"
+            else:
+                forward, lateral, turn, done = holonomic_twist(
+                    self.pose, goal, travel_yaw, False, pos_tol=pos_tol, yaw_tol=yaw_tol
+                )
+            forward, lateral, turn = self._keep_off_pallet(forward, lateral, turn)
+            if done:
+                if settled == 0:
+                    settle_yaw = base_yaw
+                settled += 1
+                self._send(hold, [0.0, 0.0, 0.0, 0.0])
+                # Hold until the filtered yaw stops moving. A short settle
+                # accepts the pose while the chassis is still coasting.
+                yaw_settled = settle_yaw is not None and abs(wrap(base_yaw - settle_yaw)) <= 0.02
+                if settled >= 6 and yaw_settled:
+                    self._stop_wheels()
+                    self.get_logger().info(
+                        f"Chassis ({base_x:.3f}, {base_y:.3f}) yaw {base_yaw:.3f}"
+                    )
+                    return True
+                if settled >= 6:
+                    settled = 0
+                self.sleep(0.05)
+                continue
+            settled = 0
+            settle_yaw = None
+            if still_pose is None or math.hypot(base_x - still_pose[0], base_y - still_pose[1]) > 0.01 or abs(
+                wrap(base_yaw - still_pose[2])
+            ) > 0.02:
+                still_pose = self.pose
+                still_since = self.get_clock().now()
+            elif (self.get_clock().now() - still_since).nanoseconds > 3.0e9:
+                dist = math.hypot(goal[0] - base_x, goal[1] - base_y)
+                yaw_gap = abs(wrap(goal[2] - base_yaw))
+                if dist <= pos_tol and (not turning or yaw_gap <= yaw_tol):
+                    self._stop_wheels()
+                    self.get_logger().info(
+                        f"Chassis at ({base_x:.3f}, {base_y:.3f}) yaw {base_yaw:.3f},"
+                        f"{dist * 100:.1f} cm from the goal"
+                    )
+                    return True
+                still_since = self.get_clock().now()
+                self.get_logger().warn("Chassis has not moved for 3 s; continuing with the current steer")
+            measured = self._measured_steer()
+            angles, drives = twist_to_wheels(forward, lateral, turn, hold)
+            hold = angles
+            self.steer_hold = angles
+            aligned = measured is not None and all(
+                steer_error(current, target) <= 0.20 for current, target in zip(measured, angles)
+            )
+            # Drive only after the steer joints have reached this maneuver.
+            # Sending speed early yaws and translates at once, which walks the
+            # chassis into the pallet and then freezes the final heading.
+            if self.via_cmd_vel:
+                self._send_twist(forward, lateral, turn)
+            elif not aligned and steer_pause < 0.50:
+                drives = [0.0, 0.0, 0.0, 0.0]
+                steer_pause += 0.05
+                deadline = deadline + Duration(seconds=0.05)
+                self._send(angles, drives)
+            else:
+                if aligned:
+                    steer_pause = 0.0
+                self._send(angles, drives)
+            now = self.get_clock().now()
+            if (now - last_report).nanoseconds > 2.0e9:
+                last_report = now
+                dist = math.hypot(goal[0] - base_x, goal[1] - base_y)
+                gap = "" if self.via_cmd_vel or aligned else ", steer not aligned yet"
+                self.get_logger().info(
+                    f"Chassis ({base_x:.3f}, {base_y:.3f}) yaw {base_yaw:.3f}, {dist:.3f} m from the goal{gap}"
+                )
+            self.sleep(0.05)
+        self._stop_wheels()
+        if self.pose is None:
+            self.get_logger().error(f"Did not reach ({x:.3f}, {y:.3f}); localization lost")
+        else:
+            base_x, base_y, base_yaw = self.pose
+            self.get_logger().error(
+                f"Did not reach ({x:.3f}, {y:.3f}); stopped at ({base_x:.3f}, {base_y:.3f}) yaw {base_yaw:.3f}"
+            )
+        return False
+
+    def _keep_off_pallet(self, forward, lateral, turn):
+        """Drop any command that closes the gap to the pallet."""
+        if self.pose is None:
+            return forward, lateral, turn
+        x, y, yaw = self.pose
+        pallet, _stand = _keep_out_rects()
+        gap = _footprint_gap((x, y, yaw), pallet)
+        cosine, sine = math.cos(yaw), math.sin(yaw)
+        world_x = cosine * forward - sine * lateral
+        world_y = sine * forward + cosine * lateral
+        center_x = pallet[0] + pallet[2] / 2.0
+        center_y = pallet[1] + pallet[3] / 2.0
+        inward_x = center_x - x
+        inward_y = center_y - y
+        norm = math.hypot(inward_x, inward_y) or 1.0
+        closing = (world_x * inward_x + world_y * inward_y) / norm
+        if gap < 0.16 and closing > 0.0:
+            world_x -= closing * inward_x / norm
+            world_y -= closing * inward_y / norm
+            forward = cosine * world_x + sine * world_y
+            lateral = -sine * world_x + cosine * world_y
+            if gap < 0.12:
+                turn = 0.0
+        return forward, lateral, turn
+
+    def _measured_steer(self):
+        if self.wheel_state is None:
+            return None
+        positions = {}
+        for name, value in zip(self.wheel_state.name, self.wheel_state.position):
+            positions[name] = float(value)
+            positions[name.rsplit("/", 1)[-1]] = float(value)
+        angles = []
+        for steer_name, _drive, _x, _y, _sign in MODULES:
+            if steer_name not in positions:
+                return None
+            angles.append(positions[steer_name])
+        return angles
+
+    def _send_twist(self, forward, lateral, turn):
+        twist = Twist()
+        twist.linear.x = float(forward)
+        twist.linear.y = float(lateral)
+        twist.angular.z = float(turn)
+        self.cmd_pub.publish(twist)
+
+    def _send(self, angles, drives):
+        stamp = self.get_clock().now().to_msg()
+        steer = JointState()
+        steer.header.stamp = stamp
+        steer.name = [module[0] for module in MODULES]
+        steer.position = [float(value) for value in angles]
+        drive = JointState()
+        drive.header.stamp = stamp
+        drive.name = [module[1] for module in MODULES]
+        drive.velocity = [float(value) for value in drives]
+        self.steer_pub.publish(steer)
+        self.drive_pub.publish(drive)
+
+    def _stop_wheels(self):
+        for _ in range(4):
+            if self.via_cmd_vel:
+                self._send_twist(0.0, 0.0, 0.0)
+            else:
+                self._send(self.steer_hold, [0.0, 0.0, 0.0, 0.0])
+            self.sleep(0.05)
+
+
+def _relax(pose):
+    """Nearest clear pose, so a few centimetres of tag noise can still plan."""
+    if base_is_clear(pose):
+        return pose
+    for radius in (0.05, 0.10, 0.15):
+        for index in range(16):
+            angle = index * math.tau / 16.0
+            trial = (pose[0] + radius * math.cos(angle), pose[1] + radius * math.sin(angle), pose[2])
+            if base_is_clear(trial):
+                return trial
+    return pose
+
+
+def main():
+    rclpy.init()
+    node = AprilTagNavigate()
+    try:
+        node.run()
+    finally:
+        node._stop_wheels()
+        node.destroy_node()
+        rclpy.shutdown()

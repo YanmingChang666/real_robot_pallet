@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  NX (192.168.254.101) host-side CycloneDDS for Linkhou chassis.
+  Chassis eth1 = 192.168.254.100; FragmentSize matches working laptop profile.
+  Interface: enP1p1s0 (wired 192.168.254.0/24). Do not bind unrelated NICs.
+-->
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain>
+    <General>
+      <FragmentSize>65000B</FragmentSize>
+      <MaxMessageSize>65000B</MaxMessageSize>
+      <Interfaces>
+        <NetworkInterface name="enP1p1s0"/>
+      </Interfaces>
+      <AllowMulticast>spdp</AllowMulticast>
+    </General>
+  </Domain>
+</CycloneDDS>

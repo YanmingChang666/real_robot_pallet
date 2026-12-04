@@ -1,0 +1,1258 @@
+{
+  "family": "tag36h11",
+  "print": "A4 portrait, 100 % scale; floor: 160 mm black square on 200 mm white; pallet: 100 mm on 125 mm, two per sheet",
+  "tag_axes": "right = image left-to-right, up = image bottom-to-top, normal = right x up (out of the paper)",
+  "base_z": 0.05,
+  "cameras": {
+    "floor_cam": {
+      "parent": "base_link",
+      "xyz": [
+        -0.335,
+        0.0,
+        0.55
+      ],
+      "quat_wxyz": [
+        0.664463,
+        0.241845,
+        0.241845,
+        0.664463
+      ],
+      "usd_axes": "USD camera: looks along -Z, image up +Y; optical frame = rotate 180 deg about X",
+      "width": 1280,
+      "height": 960,
+      "hfov_deg": 90.0,
+      "topic": "floor_tags/image_raw"
+    },
+    "pallet_cam": {
+      "parent": "base_link",
+      "xyz": [
+        0.352,
+        0.0,
+        0.2
+      ],
+      "quat_wxyz": [
+        0.653281,
+        0.270598,
+        -0.270598,
+        -0.653281
+      ],
+      "usd_axes": "USD camera: looks along -Z, image up +Y; optical frame = rotate 180 deg about X",
+      "width": 1280,
+      "height": 960,
+      "hfov_deg": 90.0,
+      "topic": "pallet_tags/image_raw"
+    },
+    "front_cam": {
+      "parent": "base_link",
+      "xyz": [
+        0.33118,
+        0.00164,
+        0.15906
+      ],
+      "quat_wxyz": [
+        0.5,
+        0.5,
+        -0.5,
+        -0.5
+      ],
+      "usd_axes": "USD camera: looks along -Z, image up +Y; optical frame = rotate 180 deg about X",
+      "width": 1280,
+      "height": 720,
+      "hfov_deg": 80.5,
+      "vfov_deg": 55.2,
+      "topic": "driver/camera/front_cam/image/Data",
+      "info_topic": "driver/camera/front_cam/camera_info"
+    },
+    "d435": {
+      "parent": "base_link",
+      "xyz": [
+        0.24464,
+        0.00164,
+        1.19771
+      ],
+      "quat_wxyz": [
+        0.65328,
+        0.2706,
+        -0.2706,
+        -0.65328
+      ],
+      "usd_axes": "USD camera: looks along -Z, image up +Y; optical frame = rotate 180 deg about X",
+      "width": 1280,
+      "height": 720,
+      "hfov_deg": 69.0,
+      "vfov_deg": 42.0,
+      "topic": "driver/camera/d435/image/Data",
+      "info_topic": "driver/camera/d435/camera_info"
+    }
+  },
+  "tags": [
+    {
+      "id": 100,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        -2.295,
+        -1.722,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "A1",
+      "sheet_corner": [
+        -2.4,
+        -1.6
+      ]
+    },
+    {
+      "id": 101,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        -1.495,
+        -1.722,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "B1",
+      "sheet_corner": [
+        -1.6,
+        -1.6
+      ]
+    },
+    {
+      "id": 102,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        -0.695,
+        -1.722,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "C1",
+      "sheet_corner": [
+        -0.8,
+        -1.6
+      ]
+    },
+    {
+      "id": 103,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        0.105,
+        -1.722,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "D1",
+      "sheet_corner": [
+        0.0,
+        -1.6
+      ]
+    },
+    {
+      "id": 104,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        1.705,
+        -1.722,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "F1",
+      "sheet_corner": [
+        1.6,
+        -1.6
+      ]
+    },
+    {
+      "id": 105,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        -2.295,
+        -0.922,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "A2",
+      "sheet_corner": [
+        -2.4,
+        -0.8
+      ]
+    },
+    {
+      "id": 106,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        -1.495,
+        -0.922,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "B2",
+      "sheet_corner": [
+        -1.6,
+        -0.8
+      ]
+    },
+    {
+      "id": 107,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        -0.695,
+        -0.922,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "C2",
+      "sheet_corner": [
+        -0.8,
+        -0.8
+      ]
+    },
+    {
+      "id": 108,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        0.105,
+        -0.922,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "D2",
+      "sheet_corner": [
+        0.0,
+        -0.8
+      ]
+    },
+    {
+      "id": 109,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        0.905,
+        -0.922,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "E2",
+      "sheet_corner": [
+        0.8,
+        -0.8
+      ]
+    },
+    {
+      "id": 110,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        1.705,
+        -0.922,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "F2",
+      "sheet_corner": [
+        1.6,
+        -0.8
+      ]
+    },
+    {
+      "id": 111,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        -2.295,
+        -0.122,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "A3",
+      "sheet_corner": [
+        -2.4,
+        0.0
+      ]
+    },
+    {
+      "id": 112,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        -1.495,
+        -0.122,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "B3",
+      "sheet_corner": [
+        -1.6,
+        0.0
+      ]
+    },
+    {
+      "id": 113,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        0.905,
+        -0.122,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "E3",
+      "sheet_corner": [
+        0.8,
+        0.0
+      ]
+    },
+    {
+      "id": 114,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        1.705,
+        -0.122,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "F3",
+      "sheet_corner": [
+        1.6,
+        0.0
+      ]
+    },
+    {
+      "id": 115,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        -2.295,
+        0.678,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "A4",
+      "sheet_corner": [
+        -2.4,
+        0.8
+      ]
+    },
+    {
+      "id": 116,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        -1.495,
+        0.678,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "B4",
+      "sheet_corner": [
+        -1.6,
+        0.8
+      ]
+    },
+    {
+      "id": 117,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        0.905,
+        0.678,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "E4",
+      "sheet_corner": [
+        0.8,
+        0.8
+      ]
+    },
+    {
+      "id": 118,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        1.705,
+        0.678,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "F4",
+      "sheet_corner": [
+        1.6,
+        0.8
+      ]
+    },
+    {
+      "id": 119,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        -2.295,
+        1.478,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "A5",
+      "sheet_corner": [
+        -2.4,
+        1.6
+      ]
+    },
+    {
+      "id": 120,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        -1.495,
+        1.478,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "B5",
+      "sheet_corner": [
+        -1.6,
+        1.6
+      ]
+    },
+    {
+      "id": 121,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        -0.695,
+        1.478,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "C5",
+      "sheet_corner": [
+        -0.8,
+        1.6
+      ]
+    },
+    {
+      "id": 122,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        0.105,
+        1.478,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "D5",
+      "sheet_corner": [
+        0.0,
+        1.6
+      ]
+    },
+    {
+      "id": 123,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        0.905,
+        1.478,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "E5",
+      "sheet_corner": [
+        0.8,
+        1.6
+      ]
+    },
+    {
+      "id": 124,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        1.705,
+        1.478,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "F5",
+      "sheet_corner": [
+        1.6,
+        1.6
+      ]
+    },
+    {
+      "id": 125,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        -2.295,
+        2.278,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "A6",
+      "sheet_corner": [
+        -2.4,
+        2.4
+      ]
+    },
+    {
+      "id": 126,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        -1.495,
+        2.278,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "B6",
+      "sheet_corner": [
+        -1.6,
+        2.4
+      ]
+    },
+    {
+      "id": 127,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        -0.695,
+        2.278,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "C6",
+      "sheet_corner": [
+        -0.8,
+        2.4
+      ]
+    },
+    {
+      "id": 128,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        0.105,
+        2.278,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "D6",
+      "sheet_corner": [
+        0.0,
+        2.4
+      ]
+    },
+    {
+      "id": 129,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        0.905,
+        2.278,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "E6",
+      "sheet_corner": [
+        0.8,
+        2.4
+      ]
+    },
+    {
+      "id": 130,
+      "kind": "grid",
+      "size": 0.16,
+      "center": [
+        1.705,
+        2.278,
+        0.0
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        1.0,
+        0.0
+      ],
+      "tile": "F6",
+      "sheet_corner": [
+        1.6,
+        2.4
+      ]
+    },
+    {
+      "id": 300,
+      "kind": "pallet",
+      "face": "west",
+      "size": 0.1,
+      "center": [
+        -0.5,
+        0.37,
+        0.1175
+      ],
+      "right": [
+        -0.0,
+        -1.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "frame": "world; pallet centre is the origin"
+    },
+    {
+      "id": 301,
+      "kind": "pallet",
+      "face": "far",
+      "size": 0.1,
+      "center": [
+        -0.16,
+        0.5,
+        0.1175
+      ],
+      "right": [
+        -1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "frame": "world; pallet centre is the origin"
+    },
+    {
+      "id": 302,
+      "kind": "pallet",
+      "face": "far",
+      "size": 0.1,
+      "center": [
+        0.16,
+        0.5,
+        0.1175
+      ],
+      "right": [
+        -1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "frame": "world; pallet centre is the origin"
+    },
+    {
+      "id": 303,
+      "kind": "pallet",
+      "face": "east",
+      "size": 0.1,
+      "center": [
+        0.5,
+        0.37,
+        0.1175
+      ],
+      "right": [
+        -0.0,
+        1.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "frame": "world; pallet centre is the origin"
+    },
+    {
+      "id": 304,
+      "kind": "pallet",
+      "face": "west",
+      "size": 0.1,
+      "center": [
+        -0.5,
+        -0.37,
+        0.1175
+      ],
+      "right": [
+        -0.0,
+        -1.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "frame": "world; pallet centre is the origin"
+    },
+    {
+      "id": 305,
+      "kind": "pallet",
+      "face": "near",
+      "size": 0.1,
+      "center": [
+        -0.16,
+        -0.5,
+        0.1175
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "frame": "world; pallet centre is the origin"
+    },
+    {
+      "id": 306,
+      "kind": "pallet",
+      "face": "near",
+      "size": 0.1,
+      "center": [
+        0.16,
+        -0.5,
+        0.1175
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "frame": "world; pallet centre is the origin"
+    },
+    {
+      "id": 307,
+      "kind": "pallet",
+      "face": "east",
+      "size": 0.1,
+      "center": [
+        0.5,
+        -0.37,
+        0.1175
+      ],
+      "right": [
+        -0.0,
+        1.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "frame": "world; pallet centre is the origin"
+    },
+    {
+      "id": 308,
+      "kind": "pallet",
+      "face": "west",
+      "size": 0.1,
+      "center": [
+        -0.5,
+        0.0,
+        0.1175
+      ],
+      "right": [
+        -0.0,
+        -1.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "frame": "world; pallet centre is the origin"
+    },
+    {
+      "id": 309,
+      "kind": "pallet",
+      "face": "east",
+      "size": 0.1,
+      "center": [
+        0.5,
+        0.0,
+        0.1175
+      ],
+      "right": [
+        -0.0,
+        1.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "frame": "world; pallet centre is the origin"
+    },
+    {
+      "id": 310,
+      "kind": "pallet",
+      "face": "near",
+      "size": 0.1,
+      "center": [
+        0.0,
+        -0.5,
+        0.1175
+      ],
+      "right": [
+        1.0,
+        0.0,
+        0.0
+      ],
+      "up": [
+        0.0,
+        0.0,
+        1.0
+      ],
+      "frame": "world; pallet centre is the origin"
+    }
+  ],
+  "cell": {
+    "name": "1x1",
+    "pallet_origin": [
+      -0.5,
+      -0.5
+    ],
+    "pallet_footprint": [
+      1.0,
+      1.0
+    ],
+    "pallet_height": 0.1,
+    "pallet_center": [
+      0.0,
+      0.0
+    ],
+    "shift_from_1200x1000": [
+      -0.0015,
+      -1.8214
+    ],
+    "carton_bounds": [
+      -0.63,
+      -0.57,
+      1.26,
+      1.14
+    ],
+    "stand_xy": [
+      0.5485,
+      -1.6414
+    ],
+    "stand_size": [
+      0.5,
+      0.36,
+      0.3
+    ],
+    "pickup": [
+      -0.2475,
+      -1.6414,
+      0.0
+    ],
+    "chassis_half": [
+      0.345,
+      0.274
+    ],
+    "riser": {
+      "top_z": 0.18,
+      "height": 0.08
+    },
+    "pallet_tag_center_z": 0.1175,
+    "stops": [
+      {
+        "name": "pickup",
+        "x": -0.2475,
+        "y": -1.6414,
+        "yaw": 0.0
+      },
+      {
+        "name": "park_west_1",
+        "x": -1.075,
+        "y": 0.37,
+        "yaw": 0.0
+      },
+      {
+        "name": "park_far_2",
+        "x": -0.16,
+        "y": 1.0325,
+        "yaw": -1.570796
+      },
+      {
+        "name": "park_far_3",
+        "x": 0.16,
+        "y": 1.0325,
+        "yaw": -1.570796
+      },
+      {
+        "name": "park_east_4",
+        "x": 1.0925,
+        "y": 0.37,
+        "yaw": 3.141593
+      },
+      {
+        "name": "park_west_5",
+        "x": -1.075,
+        "y": -0.37,
+        "yaw": 0.0
+      },
+      {
+        "name": "park_near_6",
+        "x": -0.16,
+        "y": -1.0325,
+        "yaw": 1.570796
+      },
+      {
+        "name": "park_near_7",
+        "x": 0.16,
+        "y": -1.0275,
+        "yaw": 1.570796
+      },
+      {
+        "name": "park_east_8",
+        "x": 1.0925,
+        "y": -0.37,
+        "yaw": 3.141593
+      },
+      {
+        "name": "park_west_9",
+        "x": -1.075,
+        "y": 0.0,
+        "yaw": 0.0
+      },
+      {
+        "name": "park_east_10",
+        "x": 1.0925,
+        "y": 0.0,
+        "yaw": 3.141593
+      },
+      {
+        "name": "park_near_11",
+        "x": 0.0,
+        "y": -1.0325,
+        "yaw": 1.570796
+      }
+    ],
+    "tiles": {
+      "size": 0.8,
+      "count": [
+        6,
+        6
+      ],
+      "origin": [
+        -2.4000000000000004,
+        -2.4000000000000004
+      ],
+      "columns": "A..F along +X",
+      "rows": "1..6 along +Y",
+      "sheet": [
+        0.21,
+        0.297
+      ],
+      "sheet_tag_offset": [
+        0.105,
+        -0.122
+      ],
+      "placement": "A4 sheet in the tile's -X/+Y corner, arrow to +Y: top edge on the +Y grout line, left edge on the -X grout line"
+    }
+  },
+  "derived_from": "wheel_robot_floor_tags.json (the printed sheets); same IDs and sizes",
+  "spares": [
+    131,
+    132,
+    133
+  ]
+}

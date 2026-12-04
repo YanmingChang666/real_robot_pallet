@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Real-robot AprilTag tile localization (Linkhou chassis on NX).
+#
+# Defaults (after rebuild): chassis front camera only; optional head D435 via args.
+#
+# Prerequisites:
+#   1) Linkhou chassis online (192.168.254.100), Cyclone env via ros_env_real.sh
+#   2) Optional: local RealSense → pass d435_image:=/camera/camera/color/image_raw
+#
+# Usage:
+#   tools/tile_nav_real.sh
+#   tools/tile_nav_real.sh navigate:=true goals:="C2@0"
+#   tools/tile_nav_real.sh d435_image:=/camera/camera/color/image_raw \
+#                          d435_info:=/camera/camera/color/camera_info
+set -eo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=tools/ros_env_real.sh
+source "$ROOT/tools/ros_env_real.sh"
+
+MAP_DEFAULT="$ROOT/wheel_robot_floor_tags_1x1.json"
+if [ -f "$ROOT/maps/wheel_robot_floor_tags_1x1.json" ]; then
+    MAP_DEFAULT="$ROOT/maps/wheel_robot_floor_tags_1x1.json"
+fi
+
+if pgrep -f "[t]ile_nav.launch.py" >/dev/null; then
+    echo "tile_nav.launch.py (sim) is running; stop it first." >&2
+    exit 1
+fi
+if pgrep -f "[t]ile_nav_real.launch.py" >/dev/null; then
+    echo "tile_nav_real.launch.py is already running; stop it first." >&2
+    exit 1
+fi
+
+exec ros2 launch wheel_robot_apriltag tile_nav_real.launch.py \
+    map_path:="$MAP_DEFAULT" \
+    "$@"

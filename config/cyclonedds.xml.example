@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Host-side CycloneDDS for Linkhou robot on 192.168.254.0/24.
+  Robot: eth1 = 192.168.254.100, FragmentSize 65000B.
+
+  Change NetworkInterface name to the NIC that has 192.168.254.x:
+    - NX upper PC:     enP1p1s0   (see config/cyclonedds.xml)
+    - Laptop Wi-Fi:    wlp4s0 / wlan0
+    - Laptop USB NIC:  enx...
+-->
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain>
+    <General>
+      <FragmentSize>65000B</FragmentSize>
+      <MaxMessageSize>65000B</MaxMessageSize>
+      <Interfaces>
+        <NetworkInterface name="enP1p1s0"/>
+      </Interfaces>
+      <AllowMulticast>spdp</AllowMulticast>
+    </General>
+  </Domain>
+</CycloneDDS>
