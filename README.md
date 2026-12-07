@@ -39,6 +39,7 @@ source tools/ros_env_real.sh
 
 | Step | Command |
 |------|------|
+| **Daily start (D435 check, then localization)** | `tools/start_tile_nav.sh` (same arguments as `tile_nav_real.sh`) |
 | Sensor RViz | `tools/sensor_view_real.sh` |
 | Floor tags ↔ robot RViz (after tile localization) | `tools/tile_view_real.sh` |
 | Tile localization | `tools/tile_nav_real.sh` |
@@ -49,6 +50,36 @@ source tools/ros_env_real.sh
 | Send a joint command | `ros2 topic pub --once /eai/arm_command sensor_msgs/msg/JointState "{name: ['Link1_L_joint'], position: [0.0]}"` |
 
 Localization subscribes only to the chassis front camera `/driver/camera/camera_front/image/Data` (Best Effort) by default. Without `camera_info`, it uses the map intrinsics and scales them to the first frame's resolution.
+
+## Head D435 calibration
+
+The D435 rides on the waist (`waist_yaw_Link`), so its pose on `base_link` changes with lift / pitch / yaw.
+The calibration finds its fixed mount on `waist_yaw_Link`, using the chassis camera (whose pose on the
+chassis is known) as the reference. Localization then places the D435 from the torso joints for every image.
+
+**One-off setup**
+1. Print `docs/calib_tags_A4.pdf` at 100 % (check the 100 mm bar). Page 1 shows where the sheets go:
+   wall sheets 400–403 standing on the floor against a wall, floor sheets 410–415 in front of them.
+   Pick a corner where they can stay; they must not move between calibrations.
+2. Chassis camera lens (the Linkhou driver has no `camera_info`): `tools/calibrate_d435.sh lens` with a
+   printed checkerboard (`BOARD_SIZE=8x6 BOARD_SQUARE=0.025` by default) → `calib/front_cam.yaml`.
+3. `tools/calibrate_d435.sh calibrate` with both cameras and `tools/eai_bridge.sh` running. Drive the chassis
+   between stops facing the wall, 0.9–1.5 m away, sideways ±0.2 m, turned up to ±15°; stop ~2 s at each.
+   Captures are automatic and the node prints what is still missing. Vary the waist between stops, or pass
+   `-p torso_offsets:="0.03,0,0;0,-0.05,0;0,0,0.12"` to step it automatically at each stop.
+   It solves at 24 captures (Ctrl-C solves early) and writes `calib/d435_calib.json`.
+
+**Every day** – `tools/start_tile_nav.sh`: park facing the wall 0.9–1.4 m away first. It runs
+`tools/calibrate_d435.sh check` (~30 s: both cameras must place the chassis within 10 mm / 0.3°), then starts
+`tile_nav_real.sh` with the calibration. If the check fails it offers to recalibrate.
+`SKIP_D435_CHECK=1 tools/start_tile_nav.sh` skips the check.
+
+| File | Content |
+|------|---------|
+| `calib/d435_calib.json` | mount `waist_yaw_Link → d435_optical`, held-out agreement, joint ranges covered, tag poses |
+| `calib/front_cam.yaml` | chassis camera lens |
+| `calib/captures/` | raw captures (`tools/calibrate_d435.sh solve` re-solves the last session) |
+| `calib/history/` | previous calibrations |
 
 ## Real-robot status
 

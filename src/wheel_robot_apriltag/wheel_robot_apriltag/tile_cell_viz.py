@@ -105,6 +105,9 @@ class TileCellViz(Node):
         self.declare_parameter("d435_frame", "d435_optical")
         self.declare_parameter("front_frame", "front_cam_optical")
         self.declare_parameter("frustum_depth", 1.0)
+        # False once the D435 is calibrated: the localizer then publishes the
+        # moving base_link -> d435 (torso joints x mount) itself.
+        self.declare_parameter("d435_static", True)
         path = str(self.get_parameter("map_path").value) or None
         self.map = TileMap(path)
         self.world = str(self.get_parameter("world_frame").value)
@@ -163,7 +166,8 @@ class TileCellViz(Node):
         base = str(self.get_parameter("base_frame").value)
         stamp = self.get_clock().now().to_msg()
         out = []
-        for name in ("d435", "front_cam"):
+        names = ("d435", "front_cam") if bool(self.get_parameter("d435_static").value) else ("front_cam",)
+        for name in names:
             pose = camera_in_base(self.map.cameras[name])
             tf = TransformStamped()
             tf.header.stamp = stamp

@@ -35,6 +35,11 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument("front_info", default_value=""),
             DeclareLaunchArgument("odom_topic", default_value="/controller/odom"),
+            # Head-D435 mount calibration (tools/calibrate_d435.sh) and lens calibrations.
+            DeclareLaunchArgument("d435_calib", default_value=""),
+            DeclareLaunchArgument("joint_states_topic", default_value="/joint_states"),
+            DeclareLaunchArgument("front_camera_yaml", default_value=""),
+            DeclareLaunchArgument("d435_camera_yaml", default_value=""),
             DeclareLaunchArgument("navigate", default_value="false"),
             DeclareLaunchArgument("goals", default_value=""),
             DeclareLaunchArgument("serve", default_value="true"),
@@ -70,6 +75,10 @@ def generate_launch_description():
                             LaunchConfiguration("odom_topic"), value_type=str
                         ),
                         "publish_odom_tf": True,
+                        "d435_calib": ParameterValue(LaunchConfiguration("d435_calib"), value_type=str),
+                        "joint_states_topic": ParameterValue(LaunchConfiguration("joint_states_topic"), value_type=str),
+                        "front_camera_yaml": ParameterValue(LaunchConfiguration("front_camera_yaml"), value_type=str),
+                        "d435_camera_yaml": ParameterValue(LaunchConfiguration("d435_camera_yaml"), value_type=str),
                     }
                 ],
             ),

@@ -22,4 +22,7 @@ if pgrep -f "[s]ensor_view_real.launch.py" >/dev/null && ! pgrep -f "[s]ensor_vi
 fi
 timeout 3 ros2 topic hz /apriltag/odom 2>/dev/null | head -2 || \
     echo "WARNING: /apriltag/odom is silent: start tools/tile_nav_real.sh first" >&2
-exec ros2 launch wheel_robot_apriltag tile_view_real.launch.py map_path:="$MAP" "$@"
+VIEW_ARGS=()
+# Calibrated: the localizer publishes the D435's moving pose, so no fixed copy here.
+[ -f "$ROOT/calib/d435_calib.json" ] && VIEW_ARGS+=(d435_static:=false)
+exec ros2 launch wheel_robot_apriltag tile_view_real.launch.py map_path:="$MAP" "${VIEW_ARGS[@]}" "$@"

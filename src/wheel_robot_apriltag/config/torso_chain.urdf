@@ -1,0 +1,28 @@
+<robot name="wheel_robot_torso_chain">
+  <!-- base_link -> waist_yaw_Link, extracted from wheel_robot.urdf by urdf_chain.extract_chain -->
+  <link name="base_link" />
+  <link name="linear_Link" />
+  <link name="waist_pitch_Link" />
+  <link name="waist_yaw_Link" />
+  <joint name="linear_Link" type="prismatic">
+    <origin rpy="0 0 0" xyz="-0.04645 0 0.58" />
+    <parent link="base_link" />
+    <child link="linear_Link" />
+    <axis xyz="0 0 1" />
+    <limit effort="100" lower="0" upper="0.7" velocity="1.0" />
+  </joint>
+  <joint name="waist_pitch_Link" type="revolute">
+    <origin rpy="0 0 0" xyz="0.19 0 0" />
+    <parent link="linear_Link" />
+    <child link="waist_pitch_Link" />
+    <axis xyz="0 -1 0" />
+    <limit effort="100" lower="-1.57" upper="0" velocity="1.0" />
+  </joint>
+  <joint name="waist_yaw_Link" type="revolute">
+    <origin rpy="0 0 0" xyz="0 0 0.081" />
+    <parent link="waist_pitch_Link" />
+    <child link="waist_yaw_Link" />
+    <axis xyz="0 0 -1" />
+    <limit effort="100" lower="-1" upper="1" velocity="1.0" />
+  </joint>
+</robot>

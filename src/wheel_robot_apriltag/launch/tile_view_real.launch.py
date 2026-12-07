@@ -89,6 +89,7 @@ def _nodes(context, *args, **kwargs):
                     "urdf_path": urdf_path or "",
                     "front_frame": LaunchConfiguration("front_frame").perform(context),
                     "d435_frame": LaunchConfiguration("d435_frame").perform(context),
+                    "d435_static": LaunchConfiguration("d435_static").perform(context).lower() == "true",
                 }
             ],
         )
@@ -120,6 +121,8 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument("front_frame", default_value="camera_front", description="frame_id of the chassis camera images"),
             DeclareLaunchArgument("d435_frame", default_value="d435_optical"),
+            DeclareLaunchArgument("d435_static", default_value="true",
+                                  description="false once the D435 is calibrated (the localizer publishes its moving pose)"),
             DeclareLaunchArgument("slot_layers", default_value="1"),
             DeclareLaunchArgument("rviz", default_value="true"),
             OpaqueFunction(function=_nodes),

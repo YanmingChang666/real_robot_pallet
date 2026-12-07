@@ -20,6 +20,12 @@ Outputs
 * ``/apriltag/status``: one JSON line per processed image (tags seen, used,
   rejected and why, filter sigma).
 * ``/apriltag/pallet``: measured pallet centre and yaw.
+* With ``d435_calib`` (tools/calibrate_d435.sh): the head D435 sits at
+  ``torso_chain(joints) @ mount`` on ``base_link`` for every image, so waist
+  motion is followed; TF ``base_link`` -> ``d435_optical`` shows it. Without
+  it, the D435 pose is the tag map's fixed one (waist at zero).
+* ``front_camera_yaml`` / ``d435_camera_yaml``: lens calibration (ROS
+  camera_calibration ost.yaml) used instead of CameraInfo / the map default.
 * ``/apriltag/seen`` (``MarkerArray``): for each processed image, a line from
   the camera to every tag it read, labelled with ID and distance. Green: used
   for the pose. Orange: refused (reason in ``/apriltag/status``). Blue: pallet
@@ -107,6 +113,10 @@ class TileLocalize(Node):
         self.declare_parameter("base_height", 0.040)
         self.declare_parameter("world_frame", "world")
         self.declare_parameter("seen_lifetime", 0.6)
+        self.declare_parameter("d435_calib", "")
+        self.declare_parameter("joint_states_topic", "/joint_states")
+        self.declare_parameter("front_camera_yaml", "")
+        self.declare_parameter("d435_camera_yaml", "")
         self.declare_parameter("odom_frame", "odom")
         self.declare_parameter("base_frame", "base_link")
 
@@ -126,6 +136,32 @@ class TileLocalize(Node):
                 "map_camera": camera,
             }
         self.detector = Detector()
+        for name, param in (("front_cam", "front_camera_yaml"), ("d435", "d435_camera_yaml")):
+            path = str(self.get_parameter(param).value).strip()
+            if path:
+                from wheel_robot_apriltag.d435_calib_node import load_camera_yaml
+
+                K, D, width, height = load_camera_yaml(path)
+                self.views[name].update({"K": K, "D": D, "from_yaml": True, "from_info": True, "size": (width, height)})
+                self.get_logger().info(f"{name}: lens calibration from {path} ({width}x{height})")
+        self.mount = None
+        self.joint_values = None
+        calib = str(self.get_parameter("d435_calib").value).strip()
+        if calib:
+            from sensor_msgs.msg import JointState
+
+            from wheel_robot_apriltag.d435_calib import load_mount
+            from wheel_robot_apriltag.urdf_chain import Chain
+
+            self.mount, info = load_mount(calib)
+            self.chain = Chain()
+            self.create_subscription(
+                JointState, str(self.get_parameter("joint_states_topic").value), self._on_joints, 20
+            )
+            self.get_logger().info(
+                f"d435 mount from {calib} ({info.get('created')}): {info['parent']} -> {info['child']} "
+                f"xyz {info['xyz']}; following joints {self.chain.names}"
+            )
         self.filter = OdomCorrection()
         self.buffer = OdomBuffer(seconds=3.0)
         self.last_odom = None  # (stamp msg, pose, twist)
@@ -193,7 +229,37 @@ class TileLocalize(Node):
 
     # -- inputs ------------------------------------------------------------------
 
+    def _on_joints(self, msg):
+        values = {n: float(v) for n, v in zip(msg.name, msg.position) if n in self.chain.names}
+        if values:
+            self.joint_values = dict(self.joint_values or {}, **values)
+
+    def _d435_pose(self, view):
+        """Place the D435 for this image from the torso joints; False until joints arrive."""
+        if self.joint_values is None:
+            self.get_logger().warn(
+                f"d435: calibrated mount loaded but no joint states on "
+                f"{self.get_parameter('joint_states_topic').value}; skipping D435 images",
+                throttle_duration_sec=5.0,
+            )
+            return False
+        view["base_T_camera"] = self.chain.transform(self.joint_values) @ self.mount
+        pose = view["base_T_camera"]
+        from wheel_robot_apriltag.d435_calib import quat_from_matrix
+
+        tf = TransformStamped()
+        tf.header.stamp = self.get_clock().now().to_msg()
+        tf.header.frame_id = str(self.get_parameter("base_frame").value)
+        tf.child_frame_id = "d435_optical"
+        tf.transform.translation.x, tf.transform.translation.y, tf.transform.translation.z = (float(v) for v in pose[:3, 3])
+        q = quat_from_matrix(pose[:3, :3])
+        tf.transform.rotation.x, tf.transform.rotation.y, tf.transform.rotation.z, tf.transform.rotation.w = (float(v) for v in q)
+        self.tf.sendTransform(tf)
+        return True
+
     def _on_info(self, name, msg):
+        if self.views[name].get("from_yaml"):
+            return
         if msg.k[0] > 1.0 and msg.k[4] > 1.0:
             view = self.views[name]
             view["K"] = np.array(msg.k, float).reshape(3, 3)
@@ -233,6 +299,8 @@ class TileLocalize(Node):
         if rate > 0 and now - view["last"] < 1.0 / rate:
             return
         view["last"] = now
+        if name == "d435" and self.mount is not None and not self._d435_pose(view):
+            return
         gray = _gray(msg)
         if gray is None:
             return

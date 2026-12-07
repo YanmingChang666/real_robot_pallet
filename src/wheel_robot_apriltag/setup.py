@@ -19,7 +19,7 @@ setup(
         ),
         (
             "share/" + package_name + "/config",
-            ["config/tile_view.rviz", "config/tile_view_real.rviz", "config/localize_d435.rviz"],
+            ["config/tile_view.rviz", "config/tile_view_real.rviz", "config/calib_targets.json", "config/torso_chain.urdf", "config/localize_d435.rviz"],
         ),
     ],
     install_requires=["setuptools"],
@@ -38,6 +38,7 @@ setup(
             "apriltag_tile_localize = wheel_robot_apriltag.tile_localize:main",
             "apriltag_tile_navigate = wheel_robot_apriltag.tile_navigate:main",
             "apriltag_tile_cell_viz = wheel_robot_apriltag.tile_cell_viz:main",
+            "apriltag_d435_calib = wheel_robot_apriltag.d435_calib_node:main",
         ],
     },
 )
