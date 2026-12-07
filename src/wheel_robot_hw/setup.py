@@ -9,7 +9,10 @@ setup(
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
         ("share/" + package_name, ["package.xml"]),
-        ("share/" + package_name + "/launch", ["launch/eai_px_bridge.launch.py"]),
+        (
+            "share/" + package_name + "/launch",
+            ["launch/eai_px_bridge.launch.py", "launch/embodied_joints.launch.py"],
+        ),
         ("share/" + package_name + "/config", ["config/eai_px_bridge.yaml"]),
     ],
     install_requires=["setuptools"],
@@ -21,6 +24,7 @@ setup(
     entry_points={
         "console_scripts": [
             "eai_px_bridge = wheel_robot_hw.eai_px_bridge:main",
+            "embodied_joint_state = wheel_robot_hw.embodied_joint_state:main",
         ],
     },
 )
