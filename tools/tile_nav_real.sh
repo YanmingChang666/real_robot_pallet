@@ -31,6 +31,15 @@ if pgrep -f "[t]ile_nav_real.launch.py" >/dev/null; then
     exit 1
 fi
 
+# Calibrations from tools/calibrate_d435.sh, when present.
+CALIB_ARGS=()
+if [ -f "$ROOT/calib/d435_calib.json" ]; then
+    CALIB_ARGS+=(d435_calib:="$ROOT/calib/d435_calib.json")
+else
+    echo "NOTE: no calib/d435_calib.json: the head D435 uses the map's fixed pose (waist at zero)." >&2
+fi
+[ -f "$ROOT/calib/front_cam.yaml" ] && CALIB_ARGS+=(front_camera_yaml:="$ROOT/calib/front_cam.yaml")
 exec ros2 launch wheel_robot_apriltag tile_nav_real.launch.py \
     map_path:="$MAP_DEFAULT" \
+    "${CALIB_ARGS[@]}" \
     "$@"
