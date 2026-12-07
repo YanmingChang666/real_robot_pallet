@@ -12,9 +12,15 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=tools/ros_env_real.sh
 source "$ROOT/tools/ros_env_real.sh"
 
+START_SH="${EAI_PX_START:-$HOME/EAI-PX-Client/EAI-PX-NX-20261020-2142/EAI-PX/deploy/nx/start.sh}"
 if ! curl -fsS --max-time 2 "${EAI_PX_URL}/api/robot/status" >/dev/null; then
-    echo "WARNING: EAI-PX Backend not reachable at $EAI_PX_URL" >&2
-    echo "  Start it first, e.g. bash ~/EAI-PX-Client/EAI-PX-NX-20261020-2142/EAI-PX/deploy/nx/start.sh" >&2
+    echo "ERROR: EAI-PX Backend not reachable at $EAI_PX_URL (Connection refused = not started)." >&2
+    echo "  1) Start Backend first:" >&2
+    echo "       bash $START_SH" >&2
+    echo "  2) Wait until: curl -fsS ${EAI_PX_URL}/api/robot/status" >&2
+    echo "  3) Then re-run: tools/eai_bridge.sh" >&2
+    echo "Without Backend there is no /joint_states → RViz arms stay at 0." >&2
+    exit 1
 fi
 
 exec ros2 launch wheel_robot_hw eai_px_bridge.launch.py "$@"

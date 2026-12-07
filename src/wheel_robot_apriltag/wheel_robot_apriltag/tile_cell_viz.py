@@ -13,12 +13,11 @@ Publishes
   optical frames from the tag map, the same poses the localizer uses; default
   ``d435_optical`` / ``front_cam_optical``, on the Linkhou robot the driver's
   ``camera_front``), and ``world`` -> ``pallet_map`` (where the map puts the pallet).
-* With ``joint_relay``: ``joint_states_in`` (Isaac: ``/isaac_joint_states``,
-  real robot: the EAI bridge's ``/joint_states``) re-stamped with this node's
-  clock on ``/tile_view/joint_states``, for a ``robot_state_publisher``
-  whose transforms must share a time base with the localizer's. With
-  ``urdf_path``, joints the source does not publish (the wheels on the real
-  robot) are added at 0 so the model is complete.
+* With ``joint_relay``: one or more ``joint_states_in`` topics (comma-separated;
+  real robot default: EAI ``/joint_states`` + swerve ``/isaac_joint_states``)
+  are merged by joint name, re-stamped on this node's clock, and published as
+  ``/tile_view/joint_states`` for ``robot_state_publisher`` (same time base as
+  the localizer). Missing URDF joints are filled with 0.
 """
 
 import xml.etree.ElementTree as ET
@@ -100,7 +99,8 @@ class TileCellViz(Node):
         self.declare_parameter("pallet_frame", "pallet")
         self.declare_parameter("base_frame", "base_link")
         self.declare_parameter("joint_relay", True)
-        self.declare_parameter("joint_states_in", "isaac_joint_states")
+        # Comma-separated. Later topics overwrite same joint names (wheels after arms).
+        self.declare_parameter("joint_states_in", "/joint_states,/isaac_joint_states")
         self.declare_parameter("urdf_path", "")
         self.declare_parameter("d435_frame", "d435_optical")
         self.declare_parameter("front_frame", "front_cam_optical")
@@ -118,11 +118,20 @@ class TileCellViz(Node):
         self.marker_pub = self.create_publisher(MarkerArray, "apriltag/cell", 1)
         self.robot_pub = self.create_publisher(MarkerArray, "apriltag/robot", 1)
         self.fill_joints = _movable_joints(str(self.get_parameter("urdf_path").value))
+        self._joint_pos = {}
         self.static = StaticTransformBroadcaster(self)
         self.static.sendTransform(self._static_transforms())
         if bool(self.get_parameter("joint_relay").value):
             self.joint_pub = self.create_publisher(JointState, "tile_view/joint_states", 10)
-            self.create_subscription(JointState, str(self.get_parameter("joint_states_in").value), self._relay, 10)
+            topics = [
+                t.strip()
+                for t in str(self.get_parameter("joint_states_in").value).split(",")
+                if t.strip()
+            ]
+            for topic in topics:
+                self.create_subscription(JointState, topic, self._on_joints, 10)
+            self.create_timer(0.05, self._publish_joints)
+            self.get_logger().info(f"joint relay from {topics} -> /tile_view/joint_states")
         self.create_timer(2.0, self._publish)
         self._publish()
         self.get_logger().info(
@@ -131,16 +140,20 @@ class TileCellViz(Node):
             f"slots of {int(self.get_parameter('slot_layers').value)} layer(s) in '{self.pallet}'"
         )
 
-    def _relay(self, msg):
-        msg.header.stamp = self.get_clock().now().to_msg()
-        missing = [name for name in self.fill_joints if name not in msg.name]
-        if missing:
-            msg.name = list(msg.name) + missing
-            if len(msg.position) == len(msg.name) - len(missing):
-                msg.position = list(msg.position) + [0.0] * len(missing)
-            msg.velocity = []
-            msg.effort = []
-        self.joint_pub.publish(msg)
+    def _on_joints(self, msg):
+        for name, pos in zip(msg.name, msg.position):
+            self._joint_pos[name] = float(pos)
+
+    def _publish_joints(self):
+        out = JointState()
+        out.header.stamp = self.get_clock().now().to_msg()
+        names = list(self._joint_pos.keys())
+        for name in self.fill_joints:
+            if name not in self._joint_pos:
+                names.append(name)
+        out.name = names
+        out.position = [float(self._joint_pos.get(name, 0.0)) for name in names]
+        self.joint_pub.publish(out)
 
     def _publish(self):
         self.marker_pub.publish(self.markers)

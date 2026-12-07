@@ -13,14 +13,15 @@ Topics drawn
     /apriltag/seen   camera -> tag lines per image: green used, orange refused  (localizer)
     /apriltag/odom, /apriltag/tag_fix, camera images
 
-Robot model: the arm and torso follow the EAI bridge's /joint_states (wheels
-are filled at 0). It needs the robot_description package (URDF + meshes) in
-this workspace; without it the view runs with the chassis footprint only.
-``robot_model:=true`` insists, ``false`` skips, ``auto`` (default) uses it if
-found. ``urdf_path:=/path/robot.urdf`` picks another URDF.
+Robot model: merges EAI ``/joint_states`` (arms/torso) with swerve
+``/isaac_joint_states`` (wheels) onto ``/tile_view/joint_states``. Needs the
+``robot_description`` package (URDF + meshes); without it only the chassis
+footprint is drawn. ``robot_model:=true`` insists, ``false`` skips, ``auto``
+(default) uses it if found. ``urdf_path:=/path/robot.urdf`` picks another URDF.
 
     source tools/ros_env_real.sh
-    tools/tile_nav_real.sh          # localization first
+    tools/tile_nav_d435.sh          # localization + wheel bridge
+    tools/eai_bridge.sh             # arms/torso joint_states (optional but needed for arms)
     tools/tile_view_real.sh         # this view
 
 The camera_front pose comes from the tag map (cameras.front_cam), the same one
@@ -112,7 +113,11 @@ def generate_launch_description():
             DeclareLaunchArgument("map_path", default_value="", description="tag map JSON (tools/tile_view_real.sh passes maps/)"),
             DeclareLaunchArgument("robot_model", default_value="auto", description="auto | true | false"),
             DeclareLaunchArgument("urdf_path", default_value=""),
-            DeclareLaunchArgument("joint_states_in", default_value="/joint_states", description="EAI bridge joint states"),
+            DeclareLaunchArgument(
+                "joint_states_in",
+                default_value="/joint_states,/isaac_joint_states",
+                description="Comma-separated JointState topics to merge (EAI arms + swerve wheels)",
+            ),
             DeclareLaunchArgument("front_frame", default_value="camera_front", description="frame_id of the chassis camera images"),
             DeclareLaunchArgument("d435_frame", default_value="d435_optical"),
             DeclareLaunchArgument("slot_layers", default_value="1"),
