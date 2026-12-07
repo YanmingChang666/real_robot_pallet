@@ -24,6 +24,16 @@ Outputs
   ``torso_chain(joints) @ mount`` on ``base_link`` for every image, so waist
   motion is followed; TF ``base_link`` -> ``d435_optical`` shows it. Without
   it, the D435 pose is the tag map's fixed one (waist at zero).
+  The joints are interpolated at the image stamp (``JointBuffer``). A D435
+  image is used for the chassis pose and the pallet only when the torso was
+  still for ``d435_still_window`` s before it (within ``d435_still_deg`` /
+  ``d435_still_mm``); otherwise its tags are reported as "torso moving" and
+  the chassis camera and wheel odometry carry the pose.
+* ``/apriltag/pallet_waist`` (with ``d435_calib``): the pallet centre in
+  ``waist_yaw_Link``, from a still-torso D435 image, as ``mount @ camera_T_tag``.
+  The arms are mounted on that link too, so this pose involves neither the
+  torso joints nor the chassis localization: use it for pick / place targets,
+  valid for the torso pose at the image stamp.
 * ``front_camera_yaml`` / ``d435_camera_yaml``: lens calibration (ROS
   camera_calibration ost.yaml) used instead of CameraInfo / the map default.
 * ``/apriltag/seen`` (``MarkerArray``): for each processed image, a line from
@@ -49,6 +59,7 @@ from std_msgs.msg import String
 from tf2_ros import TransformBroadcaster
 from visualization_msgs.msg import Marker, MarkerArray
 
+from wheel_robot_apriltag.joint_buffer import JointBuffer
 from wheel_robot_apriltag.localize import _gray
 from wheel_robot_apriltag.tag_fusion import (
     Detector,
@@ -115,6 +126,12 @@ class TileLocalize(Node):
         self.declare_parameter("seen_lifetime", 0.6)
         self.declare_parameter("d435_calib", "")
         self.declare_parameter("joint_states_topic", "/joint_states")
+        # D435 images count only when the torso was still this long before them.
+        self.declare_parameter("d435_still_window", 0.3)
+        self.declare_parameter("d435_still_deg", 0.3)  # waist pitch / yaw change allowed in the window
+        self.declare_parameter("d435_still_mm", 3.0)  # lift change allowed in the window
+        # How far an image stamp may lie past the newest joint state (HTTP polling lag).
+        self.declare_parameter("joint_slack", 0.25)
         self.declare_parameter("front_camera_yaml", "")
         self.declare_parameter("d435_camera_yaml", "")
         self.declare_parameter("odom_frame", "odom")
@@ -145,7 +162,7 @@ class TileLocalize(Node):
                 self.views[name].update({"K": K, "D": D, "from_yaml": True, "from_info": True, "size": (width, height)})
                 self.get_logger().info(f"{name}: lens calibration from {path} ({width}x{height})")
         self.mount = None
-        self.joint_values = None
+        self.joints = JointBuffer(seconds=3.0)
         calib = str(self.get_parameter("d435_calib").value).strip()
         if calib:
             from sensor_msgs.msg import JointState
@@ -155,6 +172,14 @@ class TileLocalize(Node):
 
             self.mount, info = load_mount(calib)
             self.chain = Chain()
+            still_rad = math.radians(float(self.get_parameter("d435_still_deg").value))
+            still_m = float(self.get_parameter("d435_still_mm").value) / 1000.0
+            self.still_tolerances = {
+                name: (still_m if kind == "prismatic" else still_rad)
+                for name, kind, _, _ in self.chain.joints
+                if kind != "fixed"
+            }
+            self.prismatic = {name for name, kind, _, _ in self.chain.joints if kind == "prismatic"}
             self.create_subscription(
                 JointState, str(self.get_parameter("joint_states_topic").value), self._on_joints, 20
             )
@@ -176,6 +201,7 @@ class TileLocalize(Node):
         self.fix_pub = self.create_publisher(PoseWithCovarianceStamped, "apriltag/tag_fix", 10)
         self.status_pub = self.create_publisher(String, "apriltag/status", 10)
         self.pallet_pub = self.create_publisher(PoseStamped, "apriltag/pallet", 10)
+        self.pallet_waist_pub = self.create_publisher(PoseStamped, "apriltag/pallet_waist", 10)
         self.marker_pub = self.create_publisher(MarkerArray, "apriltag/tags", 10)
         self.seen_pub = self.create_publisher(MarkerArray, "apriltag/seen", 10)
         self.tf = TransformBroadcaster(self)
@@ -231,31 +257,60 @@ class TileLocalize(Node):
 
     def _on_joints(self, msg):
         values = {n: float(v) for n, v in zip(msg.name, msg.position) if n in self.chain.names}
-        if values:
-            self.joint_values = dict(self.joint_values or {}, **values)
+        if not values:
+            return
+        t = _stamp_seconds(msg.header.stamp)
+        if t <= 0.0:  # unstamped publisher: arrival time is the best we have
+            t = _stamp_seconds(self.get_clock().now().to_msg())
+        if not self.joints.items:
+            missing = sorted(set(self.chain.names) - set(values))
+            if missing:
+                self.get_logger().warn(
+                    f"d435: {missing} not in the first joint state; taken as 0 until they arrive",
+                    throttle_duration_sec=10.0,
+                )
+            values = {**{n: 0.0 for n in self.chain.names}, **values}
+        self.joints.add(t, values)
 
-    def _d435_pose(self, view):
-        """Place the D435 for this image from the torso joints; False until joints arrive."""
-        if self.joint_values is None:
-            self.get_logger().warn(
-                f"d435: calibrated mount loaded but no joint states on "
-                f"{self.get_parameter('joint_states_topic').value}; skipping D435 images",
-                throttle_duration_sec=5.0,
-            )
-            return False
-        view["base_T_camera"] = self.chain.transform(self.joint_values) @ self.mount
+    def _d435_pose(self, view, stamp):
+        """Place the D435 from the torso joints at the image ``stamp``.
+
+        Returns ``{"still": bool, "spans": {...}}``, or None (image skipped) when
+        no joint state covers the stamp.
+        """
+        t = _stamp_seconds(stamp)
+        slack = float(self.get_parameter("joint_slack").value)
+        q = self.joints.at(t, slack=slack)
+        if q is None:
+            latest = self.joints.latest()
+            if latest is None:
+                why = f"no joint states on {self.get_parameter('joint_states_topic').value}"
+            else:
+                why = (
+                    f"newest joint state is {t - latest[0]:+.2f} s from the image stamp "
+                    f"(joint_slack {slack} s; joint publisher stalled or clocks differ?)"
+                )
+            self.get_logger().warn(f"d435: {why}; skipping D435 images", throttle_duration_sec=5.0)
+            return None
+        still, spans = self.joints.still(
+            t, float(self.get_parameter("d435_still_window").value), self.still_tolerances, slack=slack
+        )
+        view["base_T_camera"] = self.chain.transform(q) @ self.mount
         pose = view["base_T_camera"]
         from wheel_robot_apriltag.d435_calib import quat_from_matrix
 
         tf = TransformStamped()
-        tf.header.stamp = self.get_clock().now().to_msg()
+        tf.header.stamp = stamp  # the joint values belong to the image time
         tf.header.frame_id = str(self.get_parameter("base_frame").value)
         tf.child_frame_id = "d435_optical"
         tf.transform.translation.x, tf.transform.translation.y, tf.transform.translation.z = (float(v) for v in pose[:3, 3])
-        q = quat_from_matrix(pose[:3, :3])
-        tf.transform.rotation.x, tf.transform.rotation.y, tf.transform.rotation.z, tf.transform.rotation.w = (float(v) for v in q)
+        q_cam = quat_from_matrix(pose[:3, :3])
+        tf.transform.rotation.x, tf.transform.rotation.y, tf.transform.rotation.z, tf.transform.rotation.w = (float(v) for v in q_cam)
         self.tf.sendTransform(tf)
-        return True
+        readable = {
+            n: round(v * 1000.0, 1) if n in self.prismatic else round(math.degrees(v), 2) for n, v in spans.items()
+        }
+        return {"still": still, "spans": readable}
 
     def _on_info(self, name, msg):
         if self.views[name].get("from_yaml"):
@@ -299,8 +354,11 @@ class TileLocalize(Node):
         if rate > 0 and now - view["last"] < 1.0 / rate:
             return
         view["last"] = now
-        if name == "d435" and self.mount is not None and not self._d435_pose(view):
-            return
+        torso = None  # D435 with a calibrated mount: {"still", "spans"} at the image stamp
+        if name == "d435" and self.mount is not None:
+            torso = self._d435_pose(view, msg.header.stamp)
+            if torso is None:
+                return
         gray = _gray(msg)
         if gray is None:
             return
@@ -321,6 +379,13 @@ class TileLocalize(Node):
         t = _stamp_seconds(msg.header.stamp)
         odom_pose = self.buffer.at(t)
         status = {"camera": name, "seen": sorted(i for i, _ in detections)}
+        if torso is not None:
+            status["torso_still"] = torso["still"]
+            status["torso_span"] = torso["spans"]  # change in the window: deg, lift in mm
+        moving = torso is not None and not torso["still"]
+        if torso is not None and torso["still"]:
+            # Arm targets need no chassis pose, so this comes before the odometry check.
+            self._measure_pallet_waist(detections, view, msg.header.stamp)
         if odom_pose is None:
             status["skipped"] = "no odometry at the image time"
             self._status(status)
@@ -337,7 +402,11 @@ class TileLocalize(Node):
         kept, dropped = consistent(accepted)
         rejected += [(m.tag_id, "disagrees with the other tags") for m in dropped]
         used = []
-        if kept:
+        if kept and moving:
+            # The camera pose is only as good as the joints at this stamp; the
+            # chassis camera and wheel odometry carry the pose meanwhile.
+            rejected += [(m.tag_id, "torso moving") for m in kept]
+        elif kept:
             used = self._fuse(kept, odom_pose, msg.header.stamp, rejected)
         status.update(
             {
@@ -349,7 +418,8 @@ class TileLocalize(Node):
         )
         self._status(status)
         self._publish_seen(name, detections, view, odom_pose, used, rejected)
-        self._measure_pallet(name, detections, view, odom_pose, msg.header.stamp)
+        if not moving:
+            self._measure_pallet(name, detections, view, odom_pose, msg.header.stamp)
 
     # -- fusion ------------------------------------------------------------------
 
@@ -566,6 +636,37 @@ class TileLocalize(Node):
             f"pallet seen by {name}: centre ({x * 100:+.1f}, {y * 100:+.1f}) cm from the map, yaw {math.degrees(yaw):+.1f} deg",
             throttle_duration_sec=3.0,
         )
+
+    def _measure_pallet_waist(self, detections, view, stamp):
+        """Pallet centre in the waist frame (where the arms are mounted): ``mount @ camera_T_tag``.
+
+        Neither the torso joints nor the chassis localization enter, so their
+        errors do not reach arm targets. Same tag checks as ``_measure_pallet``.
+        """
+        from wheel_robot_apriltag.d435_calib import average_poses, quat_from_matrix
+
+        poses = []
+        for tag_id, corners in detections:
+            tag = self.tags.get(tag_id)
+            if tag is None or tag.get("kind") != "pallet":
+                continue
+            solved = solve_tag(corners, tag["size"], view["K"], view["D"])
+            if solved is None or solved[1] > 2.0 or np.linalg.norm(solved[0][:3, 3]) > 1.5:
+                continue
+            # The map puts the pallet centre on its origin, so tag_in_world is pallet_T_tag.
+            poses.append(self.mount @ solved[0] @ np.linalg.inv(tag_in_world(tag)))
+        if not poses:
+            return
+        pose = average_poses(poses)
+        msg = PoseStamped()
+        msg.header.stamp = stamp
+        msg.header.frame_id = self.chain.tip
+        msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = (float(v) for v in pose[:3, 3])
+        q = quat_from_matrix(pose[:3, :3])
+        msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w = (
+            float(v) for v in q
+        )
+        self.pallet_waist_pub.publish(msg)
 
     def _publish_markers(self):
         array = MarkerArray()

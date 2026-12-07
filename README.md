@@ -74,6 +74,14 @@ chassis is known) as the reference. Localization then places the D435 from the t
 `tile_nav_real.sh` with the calibration. If the check fails it offers to recalibrate.
 `SKIP_D435_CHECK=1 tools/start_tile_nav.sh` skips the check.
 
+**While the torso moves (palletizing)** – run `tools/embodied_joints.sh` so the waist joints are on
+`/joint_states`. Localization reads the joints at each D435 image's stamp, and uses a D435 image only when
+the torso was still for 0.3 s before it (`d435_still_window`, `d435_still_deg`, `d435_still_mm`). Otherwise its
+tags show as "torso moving" in `/apriltag/status`, and the chassis camera and wheel odometry hold the pose.
+For arm targets use `/apriltag/pallet_waist`: the pallet centre in `waist_yaw_Link`, where the arms are mounted
+too. It comes from the camera mount alone, so torso joint errors and chassis localization do not enter it.
+Look at the pallet with the torso still before each place.
+
 | File | Content |
 |------|---------|
 | `calib/d435_calib.json` | mount `waist_yaw_Link → d435_optical`, held-out agreement, joint ranges covered, tag poses |

@@ -18,6 +18,7 @@ import sys
 
 import rclpy
 from rclpy.node import Node
+from rclpy.time import Time
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 
@@ -58,8 +59,12 @@ class EmbodiedJointState(Node):
         )
 
     def _poll(self):
+        # Stamp at the middle of the request: the joints were read somewhere in
+        # it, and the localizer interpolates them at the camera image stamps.
+        sent = self.get_clock().now()
         try:
             feedback = self.station.joint_feedback()
+            received = self.get_clock().now()
         except Exception as error:
             self.get_logger().warn(f"joint feedback: {error}", throttle_duration_sec=5.0)
             return
@@ -92,7 +97,8 @@ class EmbodiedJointState(Node):
         if not names:
             return
         msg = JointState()
-        msg.header.stamp = self.get_clock().now().to_msg()
+        middle = sent.nanoseconds + (received.nanoseconds - sent.nanoseconds) // 2
+        msg.header.stamp = Time(nanoseconds=middle, clock_type=sent.clock_type).to_msg()
         msg.name = names
         msg.position = positions
         if have_effort:
