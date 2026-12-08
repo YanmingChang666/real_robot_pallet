@@ -13,8 +13,8 @@ Topics drawn
     /apriltag/seen   camera -> tag lines per image: green used, orange refused  (localizer)
     /apriltag/odom, /apriltag/tag_fix, camera images
 
-Robot model: merges EAI ``/joint_states`` (arms/torso) with swerve
-``/isaac_joint_states`` (wheels) onto ``/tile_view/joint_states``. Needs the
+Robot model: copies the upper body from ``/joint_states`` (lift, waist, both
+arms) onto ``/tile_view/joint_states``. Wheel joints stay at 0. Needs the
 ``robot_description`` package (URDF + meshes); without it only the chassis
 footprint is drawn. ``robot_model:=true`` insists, ``false`` skips, ``auto``
 (default) uses it if found. ``urdf_path:=/path/robot.urdf`` picks another URDF.
@@ -116,8 +116,8 @@ def generate_launch_description():
             DeclareLaunchArgument("urdf_path", default_value=""),
             DeclareLaunchArgument(
                 "joint_states_in",
-                default_value="/joint_states,/isaac_joint_states",
-                description="Comma-separated JointState topics to merge (EAI arms + swerve wheels)",
+                default_value="/joint_states",
+                description="Upper-body JointState topics (lift, waist, arms). Wheels are ignored.",
             ),
             DeclareLaunchArgument("front_frame", default_value="camera_front", description="frame_id of the chassis camera images"),
             DeclareLaunchArgument("d435_frame", default_value="d435_optical"),

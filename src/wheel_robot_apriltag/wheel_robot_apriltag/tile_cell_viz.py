@@ -13,11 +13,10 @@ Publishes
   optical frames from the tag map, the same poses the localizer uses; default
   ``d435_optical`` / ``front_cam_optical``, on the Linkhou robot the driver's
   ``camera_front``), and ``world`` -> ``pallet_map`` (where the map puts the pallet).
-* With ``joint_relay``: one or more ``joint_states_in`` topics (comma-separated;
-  real robot default: EAI ``/joint_states`` + swerve ``/isaac_joint_states``)
-  are merged by joint name, re-stamped on this node's clock, and published as
-  ``/tile_view/joint_states`` for ``robot_state_publisher`` (same time base as
-  the localizer). Missing URDF joints are filled with 0.
+* With ``joint_relay``: ``joint_states_in`` (default ``/joint_states``) is
+  re-stamped onto ``/tile_view/joint_states`` for ``robot_state_publisher``.
+  Only the upper body is copied: lift, waist pitch/yaw, and both arms.
+  Wheel joints stay at 0.
 """
 
 import xml.etree.ElementTree as ET
@@ -36,6 +35,13 @@ from wheel_robot_apriltag.tag_fusion import camera_in_base
 from wheel_robot_apriltag.tile_map import COLUMNS, TileMap
 
 BOX_HEIGHT = 0.10
+# Lift, waist, and both 7-DoF arms. Wheel joints are left at 0.
+UPPER_BODY_JOINTS = {
+    "linear_Link",
+    "waist_pitch_Link",
+    "waist_yaw_Link",
+    *(f"Link{i}_{side}_joint" for side in ("L", "R") for i in range(1, 8)),
+}
 
 
 def _quat(R):
@@ -99,8 +105,8 @@ class TileCellViz(Node):
         self.declare_parameter("pallet_frame", "pallet")
         self.declare_parameter("base_frame", "base_link")
         self.declare_parameter("joint_relay", True)
-        # Comma-separated. Later topics overwrite same joint names (wheels after arms).
-        self.declare_parameter("joint_states_in", "/joint_states,/isaac_joint_states")
+        # Upper body only. Wheel topics are not subscribed.
+        self.declare_parameter("joint_states_in", "/joint_states")
         self.declare_parameter("urdf_path", "")
         self.declare_parameter("d435_frame", "d435_optical")
         self.declare_parameter("front_frame", "front_cam_optical")
@@ -145,7 +151,8 @@ class TileCellViz(Node):
 
     def _on_joints(self, msg):
         for name, pos in zip(msg.name, msg.position):
-            self._joint_pos[name] = float(pos)
+            if name in UPPER_BODY_JOINTS:
+                self._joint_pos[name] = float(pos)
 
     def _publish_joints(self):
         out = JointState()

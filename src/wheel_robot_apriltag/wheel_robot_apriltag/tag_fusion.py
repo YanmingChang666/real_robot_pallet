@@ -91,6 +91,10 @@ class Detector:
     """OpenCV tag36h11 detector that works on OpenCV 4.5 (Ubuntu 22.04) and 4.7+."""
 
     def __init__(self):
+        # The default pool deadlocks ArucoDetector.detectMarkers on a live
+        # 1280x720 frame: the caller never returns, and the pose topic stays
+        # silent. One thread finishes that frame in about a third of a second.
+        cv2.setNumThreads(1)
         dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
         if hasattr(cv2.aruco, "DetectorParameters_create"):
             params = cv2.aruco.DetectorParameters_create()

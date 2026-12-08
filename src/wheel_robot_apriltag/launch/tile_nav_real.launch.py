@@ -74,7 +74,9 @@ def generate_launch_description():
                         "odom_topic": ParameterValue(
                             LaunchConfiguration("odom_topic"), value_type=str
                         ),
-                        "publish_odom_tf": True,
+                        # The chassis controller already publishes odom -> base_link.
+                        # A second copy here flips the model between two yaws.
+                        "publish_odom_tf": False,
                         "d435_calib": ParameterValue(LaunchConfiguration("d435_calib"), value_type=str),
                         "joint_states_topic": ParameterValue(LaunchConfiguration("joint_states_topic"), value_type=str),
                         "front_camera_yaml": ParameterValue(LaunchConfiguration("front_camera_yaml"), value_type=str),

@@ -69,6 +69,11 @@ class EmbodiedJointState(Node):
             self.get_logger().warn(f"joint feedback: {error}", throttle_duration_sec=5.0)
             return
         if not feedback:
+            self.get_logger().warn(
+                "embodiedStation returned no joint angles (arms and waist are disconnected); "
+                "/joint_states is not published and the model stays at the URDF zeros",
+                throttle_duration_sec=10.0,
+            )
             return
         pitch_sign = float(self.get_parameter("pitch_sign").value)
         yaw_sign = float(self.get_parameter("yaw_sign").value)

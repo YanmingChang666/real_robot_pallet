@@ -46,16 +46,20 @@ No ground truth is read. ``localization_eval`` compares against it separately.
 
 import json
 import math
+import threading
 import time
+import traceback
 
 import numpy as np
 import rclpy
+from builtin_interfaces.msg import Time
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
+from tf2_msgs.msg import TFMessage
 from tf2_ros import TransformBroadcaster
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -68,6 +72,7 @@ from wheel_robot_apriltag.tag_fusion import (
     camera_in_base,
     compose,
     consistent,
+    inverse,
     default_intrinsics,
     measure_floor,
     measurement_noise,
@@ -153,6 +158,12 @@ class TileLocalize(Node):
                 "map_camera": camera,
             }
         self.detector = Detector()
+        # Detection stays off the executor. A wedged detect() used to freeze
+        # this node: no /apriltag/status, no /apriltag/odom, and no world -> odom.
+        self._detect_lock = threading.Lock()
+        self._worker = None
+        self._worker_started = 0.0
+        self._pending = None
         for name, param in (("front_cam", "front_camera_yaml"), ("d435", "d435_camera_yaml")):
             path = str(self.get_parameter(param).value).strip()
             if path:
@@ -196,7 +207,6 @@ class TileLocalize(Node):
         self.pallet_measured = False
         self.init_text = str(self.get_parameter("init").value).strip()
 
-        sensor = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
         self.odom_pub = self.create_publisher(Odometry, "apriltag/odom", 10)
         self.fix_pub = self.create_publisher(PoseWithCovarianceStamped, "apriltag/tag_fix", 10)
         self.status_pub = self.create_publisher(String, "apriltag/status", 10)
@@ -205,6 +215,12 @@ class TileLocalize(Node):
         self.marker_pub = self.create_publisher(MarkerArray, "apriltag/tags", 10)
         self.seen_pub = self.create_publisher(MarkerArray, "apriltag/seen", 10)
         self.tf = TransformBroadcaster(self)
+        # Chassis TF odom -> base_link. The Linkhou controller's yaw here is not
+        # the yaw in /controller/odom; the filter follows the message, and the
+        # model follows this TF, so world -> odom has to be rebuilt from it.
+        self._tf_base = None
+        self._tf_yaw_noted = False
+        self.create_subscription(TFMessage, "/tf", self._on_tf, 100)
         self.create_subscription(Odometry, str(self.get_parameter("odom_topic").value), self._on_odom, 50)
         def _topic_or_none(raw: str) -> str:
             # ros2 launch rejects bare `name:=`; scripts pass none/-/off to disable.
@@ -219,10 +235,13 @@ class TileLocalize(Node):
             if not image_topic:
                 self.get_logger().info(f"{name}: image topic empty, subscription skipped")
                 continue
-            self.create_subscription(Image, image_topic, lambda m, n=name: self._on_image(n, m), sensor)
+            # RealSense publishes reliable images. A best-effort subscriber is
+            # handed a frame and then nothing, so the pose topic stays silent.
+            image_qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST)
+            self.create_subscription(Image, image_topic, lambda m, n=name: self._on_image(n, m), image_qos)
             if info_topic:
                 self.create_subscription(
-                    CameraInfo, info_topic, lambda m, n=name: self._on_info(n, m), sensor
+                    CameraInfo, info_topic, lambda m, n=name: self._on_info(n, m), image_qos
                 )
             else:
                 self.get_logger().warn(
@@ -231,6 +250,8 @@ class TileLocalize(Node):
                 )
         self.create_timer(2.0, self._publish_markers)
         self.create_timer(2.0, self._check_publishers)
+        self.create_timer(0.05, self._take_detection)
+        self.create_timer(0.5, self._watch_detector)
         self.get_logger().info(
             f"tag map {self.map.path.name}: {sum(1 for t in self.tags.values() if t['kind'] != 'pallet')} floor tags, "
             f"{sum(1 for t in self.tags.values() if t['kind'] == 'pallet')} pallet tags; init={self.init_text}"
@@ -321,6 +342,15 @@ class TileLocalize(Node):
             view["D"] = np.array(msg.d, float) if len(msg.d) in (4, 5, 8, 12, 14) and any(msg.d) else None
             view["from_info"] = True
 
+    def _on_tf(self, msg):
+        odom = str(self.get_parameter("odom_frame").value)
+        base = str(self.get_parameter("base_frame").value)
+        for transform in msg.transforms:
+            if transform.header.frame_id != odom or transform.child_frame_id != base:
+                continue
+            translation = transform.transform.translation
+            self._tf_base = (translation.x, translation.y, _yaw_of(transform.transform.rotation))
+
     def _on_odom(self, msg):
         p = msg.pose.pose
         pose = (p.position.x, p.position.y, _yaw_of(p.orientation))
@@ -353,6 +383,11 @@ class TileLocalize(Node):
         rate = float(self.get_parameter("max_rate").value)
         if rate > 0 and now - view["last"] < 1.0 / rate:
             return
+        with self._detect_lock:
+            worker = self._worker
+            pending = self._pending is not None
+        if pending or (worker is not None and worker.is_alive()):
+            return
         view["last"] = now
         torso = None  # D435 with a calibrated mount: {"still", "spans"} at the image stamp
         if name == "d435" and self.mount is not None:
@@ -375,8 +410,61 @@ class TileLocalize(Node):
                     f"{name}: default K for {width}x{height} (no CameraInfo yet)",
                     throttle_duration_sec=30.0,
                 )
-        detections = self.detector.detect(gray)
-        t = _stamp_seconds(msg.header.stamp)
+        stamp = Time(sec=int(msg.header.stamp.sec), nanosec=int(msg.header.stamp.nanosec))
+        thread = threading.Thread(
+            target=self._detect_tags, args=(name, stamp, gray, torso), daemon=True
+        )
+        with self._detect_lock:
+            if (self._worker is not None and self._worker.is_alive()) or self._pending is not None:
+                return
+            self._worker_started = time.monotonic()
+            self._worker = thread
+        thread.start()
+
+    def _detect_tags(self, name, stamp, gray, torso):
+        try:
+            with self._detect_lock:
+                detector = self.detector
+            found = detector.detect(gray)
+        except Exception:
+            self.get_logger().error(f"{name}: tag detect failed\n{traceback.format_exc()}")
+            with self._detect_lock:
+                if self._worker is threading.current_thread():
+                    self._worker = None
+            return
+        with self._detect_lock:
+            if self._worker is not threading.current_thread():
+                return
+            self._pending = (name, stamp, found, torso)
+            self._worker = None
+
+    def _watch_detector(self):
+        worker = self._worker
+        if worker is None or not worker.is_alive():
+            return
+        if time.monotonic() - self._worker_started < 1.0:
+            return
+        # detect() is inside OpenCV and will not return. Drop that detector;
+        # the stuck thread is abandoned and the next frame starts a new one.
+        self.get_logger().warn(
+            "AprilTag detection stalled; dropping this frame",
+            throttle_duration_sec=2.0,
+        )
+        with self._detect_lock:
+            self.detector = Detector()
+            self._worker = None
+
+    def _take_detection(self):
+        with self._detect_lock:
+            pending = self._pending
+            self._pending = None
+        if pending is None:
+            return
+        self._finish_image(*pending)
+
+    def _finish_image(self, name, stamp, detections, torso):
+        view = self.views[name]
+        t = _stamp_seconds(stamp)
         odom_pose = self.buffer.at(t)
         status = {"camera": name, "seen": sorted(i for i, _ in detections)}
         if torso is not None:
@@ -385,7 +473,7 @@ class TileLocalize(Node):
         moving = torso is not None and not torso["still"]
         if torso is not None and torso["still"]:
             # Arm targets need no chassis pose, so this comes before the odometry check.
-            self._measure_pallet_waist(detections, view, msg.header.stamp)
+            self._measure_pallet_waist(detections, view, stamp)
         if odom_pose is None:
             status["skipped"] = "no odometry at the image time"
             self._status(status)
@@ -407,7 +495,7 @@ class TileLocalize(Node):
             # chassis camera and wheel odometry carry the pose meanwhile.
             rejected += [(m.tag_id, "torso moving") for m in kept]
         elif kept:
-            used = self._fuse(kept, odom_pose, msg.header.stamp, rejected)
+            used = self._fuse(kept, odom_pose, stamp, rejected)
         status.update(
             {
                 "used": used,
@@ -419,7 +507,7 @@ class TileLocalize(Node):
         self._status(status)
         self._publish_seen(name, detections, view, odom_pose, used, rejected)
         if not moving:
-            self._measure_pallet(name, detections, view, odom_pose, msg.header.stamp)
+            self._measure_pallet(name, detections, view, odom_pose, stamp)
 
     # -- fusion ------------------------------------------------------------------
 
@@ -511,7 +599,23 @@ class TileLocalize(Node):
         if str(self.get_parameter("tf_stamp").value) == "now":
             stamp = self.get_clock().now().to_msg()
         base_height = float(self.get_parameter("base_height").value)
-        transforms = [_transform(stamp, frames[0], frames[1], self.filter.C, z=base_height)]
+        # world -> odom * (chassis odom -> base_link) must be the tag pose.
+        # Publishing filter.C assumes the TF yaw matches /controller/odom. On the
+        # Linkhou chassis it does not: the message yaw stays 0 while the TF yaw
+        # is the wheel heading, and the mesh then faces away from the tags.
+        correction = self.filter.C
+        tf_base = self._tf_base
+        if tf_base is not None and not bool(self.get_parameter("publish_odom_tf").value):
+            gap = wrap(tf_base[2] - odom_pose[2])
+            if abs(gap) > math.radians(1.0) and not self._tf_yaw_noted:
+                self._tf_yaw_noted = True
+                self.get_logger().warn(
+                    f"chassis TF yaw {math.degrees(tf_base[2]):.1f} deg != "
+                    f"/controller/odom yaw {math.degrees(odom_pose[2]):.1f} deg; "
+                    "world -> odom follows the TF so the model faces the tags"
+                )
+            correction = compose(world, inverse(tf_base))
+        transforms = [_transform(stamp, frames[0], frames[1], correction, z=base_height)]
         if bool(self.get_parameter("publish_odom_tf").value):
             transforms.append(_transform(stamp, frames[1], frames[2], odom_pose))
         transforms.append(_transform(stamp, frames[0], str(self.get_parameter("pallet_frame").value), self.pallet_pose))
