@@ -23,8 +23,8 @@ MODE="${1:-check}"
 shift || true
 CALIB="$ROOT/calib"
 mkdir -p "$CALIB/captures"
-MAP="$ROOT/wheel_robot_floor_tags_1x1.json"
-[ -f "$ROOT/maps/wheel_robot_floor_tags_1x1.json" ] && MAP="$ROOT/maps/wheel_robot_floor_tags_1x1.json"
+# shellcheck source=tools/tag_map.sh
+source "$ROOT/tools/tag_map.sh"
 FRONT_IMAGE="${FRONT_IMAGE:-/driver/camera/camera_front/image/Data}"
 D435_IMAGE="${D435_IMAGE:-/camera/camera/color/image_raw}"
 D435_INFO="${D435_INFO:-/camera/camera/color/camera_info}"

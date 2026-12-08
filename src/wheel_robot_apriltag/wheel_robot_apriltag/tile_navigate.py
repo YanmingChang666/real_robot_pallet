@@ -18,6 +18,15 @@ The drive loop itself is ``navigate.AprilTagNavigate._drive``.
 Publishes ``apriltag/path``, ``apriltag/goal``, ``apriltag/arrived`` and a JSON
 ``apriltag/nav_status`` line per goal (and ``{"event": "done"}`` at the end
 of the ``goals`` list).
+
+Paper on the floor (``avoid_sheets``, default on): routes keep the wheels off
+the tag sheets where possible (see tile_map). ``apriltag/wheel_tracks`` draws
+where the four wheels will roll (red: on paper), ``apriltag/trail`` the path
+driven. While driving, wheel travel on paper is summed from the pose estimate
+and reported per goal.
+
+``execute:=false`` is a dry run: each goal is planned and drawn as if the
+chassis had arrived at the previous one; the wheels never move.
 """
 
 import collections
@@ -26,8 +35,9 @@ import math
 import time
 
 import rclpy
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
+from geometry_msgs.msg import Point, PoseStamped, PoseWithCovarianceStamped
 from nav_msgs.msg import Path
+from visualization_msgs.msg import Marker, MarkerArray
 from rclpy.parameter import Parameter
 from std_msgs.msg import String
 
@@ -44,12 +54,31 @@ class TileNavigate(AprilTagNavigate):
         self.declare_parameter("serve", True)  # keep taking topic goals after the list
         self.declare_parameter("checkpoint_wait", 3.0)
         self.declare_parameter("fix_max_age", 0.6)
-        self.declare_parameter("leg_pos_tol", 0.05)
+        self.declare_parameter("leg_pos_tol", 0.03)
+        # Pull drift off a leg back while driving (see motion.CROSS_TRACK_GAIN); 0 = old behaviour.
+        self.declare_parameter("cross_track_gain", 1.0)
         self.declare_parameter("final_pos_tol", 0.02)
         self.declare_parameter("final_yaw_tol", 0.03)
         self.declare_parameter("margin", 0.08)
+        self.declare_parameter("avoid_sheets", True)
+        self.declare_parameter("wheel_contact", 0.05)
+        self.declare_parameter("sheet_margin", 0.03)
+        # Dry run without localization: plan from this goal (e.g. "pickup") instead of the estimate.
+        self.declare_parameter("dry_start", "")
         path = str(self.get_parameter("map_path").value) or None
         self.map = TileMap(path)
+        self.map.avoid_sheets = bool(self.get_parameter("avoid_sheets").value)
+        from wheel_robot_apriltag import motion
+
+        motion.CROSS_TRACK_GAIN = float(self.get_parameter("cross_track_gain").value)
+        self.map.wheel_contact = float(self.get_parameter("wheel_contact").value)
+        self.map.sheet_margin = float(self.get_parameter("sheet_margin").value)
+        self.tracks_pub = self.create_publisher(MarkerArray, "apriltag/wheel_tracks", 10)
+        self.trail_pub = self.create_publisher(Path, "apriltag/trail", 10)
+        self.trail = Path()
+        self.trail.header.frame_id = "world"
+        self.paper = {}  # sheet id -> wheel metres on it, while driving the current goal
+        self.last_monitor = None
         self.queue = collections.deque()
         self.last_fix = None  # monotonic time of the last accepted tag fix
         self.guard = 0.05
@@ -62,6 +91,25 @@ class TileNavigate(AprilTagNavigate):
 
     def _on_fix(self, _msg):
         self.last_fix = time.monotonic()
+
+    def _on_odom(self, msg):
+        super()._on_odom(msg)
+        pose = self.pose
+        if self.last_monitor is not None:
+            moved = self.map.wheel_points(pose) - self.map.wheel_points(self.last_monitor)
+            per_wheel = (moved ** 2).sum(axis=1) ** 0.5
+            if float(per_wheel.max()) < 0.002:
+                return
+            for wheel, sheet in self.map.wheels_on_sheets(pose):
+                self.paper[sheet] = self.paper.get(sheet, 0.0) + float(per_wheel[wheel])
+        self.last_monitor = pose
+        last = self.trail.poses[-1].pose.position if self.trail.poses else None
+        if last is None or math.hypot(pose[0] - last.x, pose[1] - last.y) > 0.03:
+            self.trail.poses.append(self._stamp(pose))
+            if len(self.trail.poses) > 5000:
+                self.trail.poses = self.trail.poses[-5000:]
+            self.trail.header.stamp = self.get_clock().now().to_msg()
+            self.trail_pub.publish(self.trail)
 
     def _on_goal_name(self, msg):
         try:
@@ -86,13 +134,20 @@ class TileNavigate(AprilTagNavigate):
                     self.get_logger().error(str(error))
                     return
         listed = len(self.queue)
-        if not self._wait_pose(30.0):
+        dry_start = str(self.get_parameter("dry_start").value).strip()
+        if not bool(self.get_parameter("execute").value) and dry_start:
+            start = self.map.parse_goal(dry_start)
+            self.dry_pose = (start.x, start.y, start.yaw if start.yaw is not None else 0.0)
+            self.get_logger().info(f"Dry run from {start.name}: planning and drawing only, the wheels stay still.")
+            for _ in range(10):  # let RViz subscribers connect
+                rclpy.spin_once(self, timeout_sec=0.1)
+        elif not self._wait_pose(30.0):
             self.get_logger().error(
                 "No /apriltag/odom within 30 s: is Isaac Sim playing, and are wheel_odometry and "
                 "apriltag_tile_localize running? The localizer starts publishing after its first tag fix."
             )
             return
-        x, y, yaw = self.pose
+        x, y, yaw = self.pose if self.pose is not None else self.dry_pose
         self.get_logger().info(
             f"Localized at ({x:.3f}, {y:.3f}) yaw {math.degrees(yaw):.1f} deg, tile {self.map.tile_name(x, y)}. "
             f"{listed} goal(s) queued."
@@ -101,7 +156,7 @@ class TileNavigate(AprilTagNavigate):
         while rclpy.ok():
             if self.queue:
                 goal = self.queue.popleft()
-                self.go_to(goal)
+                self.go_to(goal, start=getattr(self, "dry_pose", None))
                 done_listed += 1
                 if done_listed == listed:
                     self._report({"event": "done"})
@@ -110,8 +165,9 @@ class TileNavigate(AprilTagNavigate):
                 break
             rclpy.spin_once(self, timeout_sec=0.1)
 
-    def go_to(self, goal):
-        start = self.pose
+    def go_to(self, goal, start=None):
+        dry = not bool(self.get_parameter("execute").value)
+        start = start or self.pose
         self.goal_pub.publish(self._stamp((goal.x, goal.y, goal.yaw if goal.yaw is not None else start[2])))
         try:
             plan = self.map.plan(start, goal, margin=float(self.get_parameter("margin").value))
@@ -120,11 +176,25 @@ class TileNavigate(AprilTagNavigate):
             self._report({"event": "failed", "goal": goal.name, "reason": str(error)})
             return False
         self._publish_plan(start, plan)
+        self._publish_tracks(start, plan)
         text = " | ".join(
             f"heading {math.degrees(yaw):.0f} deg: " + " -> ".join(f"({px:.2f}, {py:.2f})" for px, py in points)
             for yaw, points in plan.segments
         )
-        self.get_logger().info(f"Goal {goal.name}: {text}, then yaw to {math.degrees(plan.goal_yaw):.0f} deg")
+        exposure = plan.exposure or self.map.exposure(start, plan)
+        on_paper = exposure["metres"] + exposure["turn_metres"]
+        self.get_logger().info(
+            f"Goal {goal.name}: {text}, then yaw to {math.degrees(plan.goal_yaw):.0f} deg. "
+            + (f"Wheels on paper: {on_paper:.2f} m planned (sheets {exposure['sheets']})" if on_paper > 0 else "Wheels stay off the paper.")
+        )
+        if dry:
+            end = (plan.segments[-1][1][-1][0], plan.segments[-1][1][-1][1], plan.goal_yaw)
+            self._report({"event": "planned", "goal": goal.name, "goal_pose": list(end), "paper_m_planned": round(on_paper, 3),
+                          "sheets": exposure["sheets"]})
+            self.dry_pose = end
+            self.sleep(float(self.get_parameter("dwell").value))
+            return True
+        self.paper = {}
         # Inward motion is only refused closer than the goal itself sits to the cartons.
         goal_gap = footprint_gap((goal.x, goal.y, plan.goal_yaw), self.map.half, self.map.obstacles["cartons"])
         self.guard = max(0.0, min(0.05, goal_gap - 0.02))
@@ -154,12 +224,21 @@ class TileNavigate(AprilTagNavigate):
             f"Arrived at {goal.name}: estimate ({x:.3f}, {y:.3f}) yaw {math.degrees(yaw):.1f} deg, "
             f"{error_cm:.1f} cm from the goal by the estimate"
         )
+        driven = sum(self.paper.values())
+        if driven > 0:
+            self.get_logger().warn(
+                f"Wheels rolled about {driven:.2f} m on paper getting here (by the estimate): "
+                + ", ".join(f"sheet {k} {v:.2f} m" for k, v in sorted(self.paper.items()))
+            )
         self._report(
             {
                 "event": "arrived",
                 "goal": goal.name,
                 "goal_pose": [goal.x, goal.y, plan.goal_yaw],
                 "estimate": [x, y, yaw],
+                "paper_m_planned": round(on_paper, 3),
+                "paper_m_estimated": round(driven, 3),
+                "sheets": sorted(self.paper),
             }
         )
         self.sleep(float(self.get_parameter("dwell").value))
@@ -213,6 +292,49 @@ class TileNavigate(AprilTagNavigate):
             "Checkpoint: no tag in view; the last leg runs on odometry since the previous fix"
         )
 
+    def _publish_tracks(self, start, plan):
+        """Where the four wheels will roll: grey lines, red where on paper."""
+        array = MarkerArray()
+        clear = Marker()
+        clear.action = Marker.DELETEALL
+        array.markers.append(clear)
+        stamp = self.get_clock().now().to_msg()
+        poses = [start]
+        for yaw, points in plan.segments:
+            poses += _turn(poses[-1], yaw) + [(px, py, yaw) for px, py in points]
+        poses += _turn(poses[-1], plan.goal_yaw)
+        dense = []
+        for a, b in zip(poses, poses[1:]):
+            n = max(1, int(max(math.hypot(b[0] - a[0], b[1] - a[1]), abs(wrap(b[2] - a[2])) * 0.32) / 0.02))
+            dense += [(a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n, a[2] + wrap(b[2] - a[2]) * i / n) for i in range(n)]
+        dense.append(poses[-1])
+        wheels = [self.map.wheel_points(p) for p in dense]
+        for w in range(len(self.map.wheel_offsets)):
+            line = Marker()
+            line.header.frame_id = "world"
+            line.header.stamp = stamp
+            line.ns, line.id, line.type, line.action = "wheel_paths", w, Marker.LINE_STRIP, Marker.ADD
+            line.pose.orientation.w = 1.0
+            line.scale.x = 0.012
+            line.color.r, line.color.g, line.color.b, line.color.a = 0.7, 0.7, 0.7, 0.8
+            line.points = [Point(x=float(pts[w, 0]), y=float(pts[w, 1]), z=0.004) for pts in wheels]
+            array.markers.append(line)
+        exposure = plan.exposure or self.map.exposure(start, plan)
+        hot = Marker()
+        hot.header.frame_id = "world"
+        hot.header.stamp = stamp
+        hot.ns, hot.id, hot.type, hot.action = "on_paper", 0, Marker.LINE_LIST, Marker.ADD
+        hot.pose.orientation.w = 1.0
+        hot.scale.x = 0.03
+        hot.color.r, hot.color.g, hot.color.b, hot.color.a = 1.0, 0.1, 0.1, 0.95
+        for a, b, _sheet in exposure["tracks"]:
+            if math.hypot(b[0] - a[0], b[1] - a[1]) < 0.005:
+                b = (a[0] + 0.01, a[1])
+            hot.points += [Point(x=a[0], y=a[1], z=0.006), Point(x=b[0], y=b[1], z=0.006)]
+        if hot.points:
+            array.markers.append(hot)
+        self.tracks_pub.publish(array)
+
     def _report(self, data):
         self.status_pub.publish(String(data=json.dumps(data)))
 
@@ -251,6 +373,15 @@ class TileNavigate(AprilTagNavigate):
             lateral = -sine * world_x + cosine * world_y
             turn = 0.0
         return forward, lateral, turn
+
+
+def _turn(pose, yaw):
+    """Intermediate poses of a yaw in place (for drawing the wheel arcs)."""
+    delta = wrap(yaw - pose[2])
+    if abs(delta) < 1e-3:
+        return []
+    n = max(2, int(abs(delta) / math.radians(5)))
+    return [(pose[0], pose[1], pose[2] + delta * i / n) for i in range(1, n + 1)]
 
 
 def main():

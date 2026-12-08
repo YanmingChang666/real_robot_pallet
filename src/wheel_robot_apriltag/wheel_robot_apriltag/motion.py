@@ -7,6 +7,10 @@ Translation holds the travel heading. The chassis yaws in place only when
 import math
 
 
+# 0: drive only the larger axis (original behaviour). The tile navigator sets 1.
+CROSS_TRACK_GAIN = 0.0
+
+
 def wrap(angle):
     return math.atan2(math.sin(angle), math.cos(angle))
 
@@ -32,9 +36,13 @@ def _axis_world(pose, goal, tol):
     error_y = goal[1] - pose[1]
     if math.hypot(error_x, error_y) <= tol:
         return 0.0, 0.0
+    # With CROSS_TRACK_GAIN > 0 the smaller axis is corrected too, so drift
+    # off an axis-aligned leg is pulled back while driving (tile navigator:
+    # lanes between floor-tag sheets are only a few centimetres wide).
+    gain = CROSS_TRACK_GAIN
     if abs(error_x) >= abs(error_y):
-        return error_x, 0.0
-    return 0.0, error_y
+        return error_x, gain * error_y
+    return gain * error_x, error_y
 
 
 def _approach_cap(distance):

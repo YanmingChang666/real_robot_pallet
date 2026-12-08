@@ -27,6 +27,7 @@ rm -f \
     "$HERE/src/wheel_robot_nav/launch/navigation_moveit.launch.py"
 cp -a "$PARENT/wheel_robot_floor_tags_1x1.json" "$HERE/"
 cp -a "$PARENT/wheel_robot_floor_tags_1x1.json" "$HERE/maps/"
+[ -f "$PARENT/wheel_robot_floor_tags_1x1_v2.json" ] && cp -a "$PARENT/wheel_robot_floor_tags_1x1_v2.json" "$HERE/maps/"
 # Keep this tree's trimmed setup.py / README / tools overrides if present after sync:
 # re-apply deploy setup.py from git-less templates stored here
 echo "Synced packages. Re-check setup.py launch lists if parent added files, then tools/build.sh"

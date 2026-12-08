@@ -43,6 +43,14 @@ def generate_launch_description():
             DeclareLaunchArgument("navigate", default_value="false"),
             DeclareLaunchArgument("goals", default_value=""),
             DeclareLaunchArgument("serve", default_value="true"),
+            # Navigator: execute:=false = dry run (plan and draw, wheels still); dry_start:=pickup = no localization needed.
+            DeclareLaunchArgument("execute", default_value="true"),
+            DeclareLaunchArgument("dry_start", default_value=""),
+            # Keep the wheels off the floor-tag sheets where possible.
+            DeclareLaunchArgument("avoid_sheets", default_value="true"),
+            # Drive: pull drift off a leg back while driving; corner tolerance (m).
+            DeclareLaunchArgument("cross_track_gain", default_value="1.0"),
+            DeclareLaunchArgument("leg_pos_tol", default_value="0.03"),
             DeclareLaunchArgument("bridge", default_value="true"),
             Node(
                 package="wheel_robot_apriltag",
@@ -102,6 +110,11 @@ def generate_launch_description():
                         "goals": ParameterValue(
                             LaunchConfiguration("goals"), value_type=str
                         ),
+                        "execute": ParameterValue(LaunchConfiguration("execute"), value_type=bool),
+                        "dry_start": ParameterValue(LaunchConfiguration("dry_start"), value_type=str),
+                        "avoid_sheets": ParameterValue(LaunchConfiguration("avoid_sheets"), value_type=bool),
+                        "cross_track_gain": ParameterValue(LaunchConfiguration("cross_track_gain"), value_type=float),
+                        "leg_pos_tol": ParameterValue(LaunchConfiguration("leg_pos_tol"), value_type=float),
                         "serve": ParameterValue(
                             LaunchConfiguration("serve"), value_type=bool
                         ),

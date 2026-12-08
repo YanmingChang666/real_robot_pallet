@@ -15,8 +15,8 @@ set -eo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=tools/ros_env_real.sh
 source "$ROOT/tools/ros_env_real.sh"
-MAP="$ROOT/wheel_robot_floor_tags_1x1.json"
-[ -f "$ROOT/maps/wheel_robot_floor_tags_1x1.json" ] && MAP="$ROOT/maps/wheel_robot_floor_tags_1x1.json"
+# shellcheck source=tools/tag_map.sh
+source "$ROOT/tools/tag_map.sh"
 if pgrep -f "[s]ensor_view_real.launch.py" >/dev/null && ! pgrep -f "[s]ensor_view_real.launch.py.*publish_static_tf:=false" >/dev/null; then
     echo "WARNING: sensor_view_real also publishes base_link -> camera_front. Restart it with publish_static_tf:=false." >&2
 fi

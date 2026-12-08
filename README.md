@@ -43,13 +43,31 @@ source tools/ros_env_real.sh
 | Sensor RViz | `tools/sensor_view_real.sh` |
 | Floor tags ↔ robot RViz (after tile localization) | `tools/tile_view_real.sh` |
 | Tile localization | `tools/tile_nav_real.sh` |
-| Navigation | `tools/tile_nav_real.sh navigate:=true goals:="C2@0"` |
+| Preview a route (robot stays still; RViz shows the wheel tracks, red = on a tag sheet) | `START=pickup tools/preview_route_real.sh "park_west_1;park_far_2"` |
+| Navigation | `tools/tile_nav_real.sh navigate:=true goals:="C2@0"` (routes keep the wheels off the tag sheets where possible; `avoid_sheets:=false` for the old routes) |
 | Optional head D435 | `tools/tile_nav_real.sh d435_image:=/camera/camera/color/image_raw d435_info:=/camera/camera/color/camera_info` |
 | EAI dual-arm bridge | `tools/eai_bridge.sh` |
 | Enable arms | `ros2 service call /eai_px_bridge/enable_arms std_srvs/srv/Trigger {}` |
 | Send a joint command | `ros2 topic pub --once /eai/arm_command sensor_msgs/msg/JointState "{name: ['Link1_L_joint'], position: [0.0]}"` |
 
 Localization subscribes only to the chassis front camera `/driver/camera/camera_front/image/Data` (Best Effort) by default. Without `camera_info`, it uses the map intrinsics and scales them to the first frame's resolution.
+
+## Floor-tag map (v1 / v2)
+
+All real-robot scripts (`tile_nav_real`, `tile_view_real`, `preview_route_real`, `calibrate_d435`)
+load the same map, chosen by `tools/use_tag_map.sh`:
+
+| Map | File | Sheets |
+|---|---|---|
+| v1 (default) | `maps/wheel_robot_floor_tags_1x1.json` | original layout, every sheet in its tile's top-left corner |
+| v2 | `maps/wheel_robot_floor_tags_1x1_v2.json` | wheels-off-paper layout: `docs/apriltag_print/layout_plan_1x1_v2_A4.pdf` in the sim repo (16 stay, 15 move, spares 131-133 added) |
+
+1. Try v2 without moving the robot: `TAG_MAP=v2 START=pickup tools/preview_route_real.sh "park_west_1;pickup"`.
+2. Re-tape the floor (page 2 of the v2 layout PDF), then `tools/use_tag_map.sh v2`.
+3. `tools/calibrate_d435.sh check`, then drive slowly at first.
+
+The map must match the sheets on the floor; `tools/use_tag_map.sh v1` switches back.
+`TAG_MAP=v1|v2|path.json` in front of one command overrides the choice for that run.
 
 ## Head D435 calibration
 

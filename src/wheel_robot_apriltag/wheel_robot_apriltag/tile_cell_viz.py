@@ -13,10 +13,12 @@ Publishes
   optical frames from the tag map, the same poses the localizer uses; default
   ``d435_optical`` / ``front_cam_optical``, on the Linkhou robot the driver's
   ``camera_front``), and ``world`` -> ``pallet_map`` (where the map puts the pallet).
-* With ``joint_relay``: ``joint_states_in`` (default ``/joint_states``) is
-  re-stamped onto ``/tile_view/joint_states`` for ``robot_state_publisher``.
-  Only the upper body is copied: lift, waist pitch/yaw, and both arms.
-  Wheel joints stay at 0.
+* With ``joint_relay``: ``joint_states_in`` (Isaac: ``/isaac_joint_states``,
+  real robot: the EAI bridge's ``/joint_states``) re-stamped with this node's
+  clock on ``/tile_view/joint_states``, for a ``robot_state_publisher``
+  whose transforms must share a time base with the localizer's. With
+  ``urdf_path``, joints the source does not publish (the wheels on the real
+  robot) are added at 0 so the model is complete.
 """
 
 import xml.etree.ElementTree as ET
@@ -35,13 +37,6 @@ from wheel_robot_apriltag.tag_fusion import camera_in_base
 from wheel_robot_apriltag.tile_map import COLUMNS, TileMap
 
 BOX_HEIGHT = 0.10
-# Lift, waist, and both 7-DoF arms. Wheel joints are left at 0.
-UPPER_BODY_JOINTS = {
-    "linear_Link",
-    "waist_pitch_Link",
-    "waist_yaw_Link",
-    *(f"Link{i}_{side}_joint" for side in ("L", "R") for i in range(1, 8)),
-}
 
 
 def _quat(R):
@@ -105,12 +100,14 @@ class TileCellViz(Node):
         self.declare_parameter("pallet_frame", "pallet")
         self.declare_parameter("base_frame", "base_link")
         self.declare_parameter("joint_relay", True)
-        # Upper body only. Wheel topics are not subscribed.
-        self.declare_parameter("joint_states_in", "/joint_states")
+        self.declare_parameter("joint_states_in", "isaac_joint_states")
         self.declare_parameter("urdf_path", "")
         self.declare_parameter("d435_frame", "d435_optical")
         self.declare_parameter("front_frame", "front_cam_optical")
         self.declare_parameter("frustum_depth", 1.0)
+        self.declare_parameter("wheel_contact", 0.05)
+        self.declare_parameter("base_height", 0.040)  # base_link above the floor (as the localizer)
+        self.declare_parameter("sheet_margin", 0.03)
         # False once the D435 is calibrated: the localizer then publishes the
         # moving base_link -> d435 (torso joints x mount) itself.
         self.declare_parameter("d435_static", True)
@@ -127,20 +124,11 @@ class TileCellViz(Node):
         self.marker_pub = self.create_publisher(MarkerArray, "apriltag/cell", 1)
         self.robot_pub = self.create_publisher(MarkerArray, "apriltag/robot", 1)
         self.fill_joints = _movable_joints(str(self.get_parameter("urdf_path").value))
-        self._joint_pos = {}
         self.static = StaticTransformBroadcaster(self)
         self.static.sendTransform(self._static_transforms())
         if bool(self.get_parameter("joint_relay").value):
             self.joint_pub = self.create_publisher(JointState, "tile_view/joint_states", 10)
-            topics = [
-                t.strip()
-                for t in str(self.get_parameter("joint_states_in").value).split(",")
-                if t.strip()
-            ]
-            for topic in topics:
-                self.create_subscription(JointState, topic, self._on_joints, 10)
-            self.create_timer(0.05, self._publish_joints)
-            self.get_logger().info(f"joint relay from {topics} -> /tile_view/joint_states")
+            self.create_subscription(JointState, str(self.get_parameter("joint_states_in").value), self._relay, 10)
         self.create_timer(2.0, self._publish)
         self._publish()
         self.get_logger().info(
@@ -149,21 +137,16 @@ class TileCellViz(Node):
             f"slots of {int(self.get_parameter('slot_layers').value)} layer(s) in '{self.pallet}'"
         )
 
-    def _on_joints(self, msg):
-        for name, pos in zip(msg.name, msg.position):
-            if name in UPPER_BODY_JOINTS:
-                self._joint_pos[name] = float(pos)
-
-    def _publish_joints(self):
-        out = JointState()
-        out.header.stamp = self.get_clock().now().to_msg()
-        names = list(self._joint_pos.keys())
-        for name in self.fill_joints:
-            if name not in self._joint_pos:
-                names.append(name)
-        out.name = names
-        out.position = [float(self._joint_pos.get(name, 0.0)) for name in names]
-        self.joint_pub.publish(out)
+    def _relay(self, msg):
+        msg.header.stamp = self.get_clock().now().to_msg()
+        missing = [name for name in self.fill_joints if name not in msg.name]
+        if missing:
+            msg.name = list(msg.name) + missing
+            if len(msg.position) == len(msg.name) - len(missing):
+                msg.position = list(msg.position) + [0.0] * len(missing)
+            msg.velocity = []
+            msg.effort = []
+        self.joint_pub.publish(msg)
 
     def _publish(self):
         self.marker_pub.publish(self.markers)
@@ -238,6 +221,20 @@ class TileCellViz(Node):
         arrow.scale.x, arrow.scale.y, arrow.scale.z = 0.03, 0.07, 0.08
         arrow.color.r, arrow.color.g, arrow.color.b, arrow.color.a = 0.1, 0.9, 1.0, 1.0
         array.markers.append(arrow)
+        # Wheel contact circles, and the margin the planner keeps from paper.
+        from wheel_robot_apriltag.tile_map import WHEEL_OFFSETS
+
+        contact = float(self.get_parameter("wheel_contact").value)
+        margin = float(self.get_parameter("sheet_margin").value)
+        for w, (wx, wy) in enumerate(WHEEL_OFFSETS):
+            for k, (radius, rgba) in enumerate(((contact, (0.15, 0.15, 0.15, 0.9)), (contact + margin, (1.0, 0.55, 0.1, 0.35)))):
+                disc = self._marker("wheels", 2 * w + k, Marker.CYLINDER, base)
+                disc.pose.position.x, disc.pose.position.y = wx, wy
+                disc.pose.position.z = -float(self.get_parameter("base_height").value) + 0.004 + 0.002 * (1 - k)
+                disc.scale.x = disc.scale.y = 2 * radius
+                disc.scale.z = 0.002
+                disc.color.r, disc.color.g, disc.color.b, disc.color.a = rgba
+                array.markers.append(disc)
         depth = float(self.get_parameter("frustum_depth").value)
         for k, (name, color) in enumerate((("d435", (1.0, 0.85, 0.2)), ("front_cam", (1.0, 0.4, 0.8)))):
             camera = self.map.cameras[name]
@@ -277,6 +274,20 @@ class TileCellViz(Node):
         add(self._box("pallet_map", 0, (px + lx / 2, py + ly / 2, ph / 2), (lx, ly, ph), (0.78, 0.65, 0.45, 0.35)))
         add(self._box("pallet_map", 1, (px + lx / 2, py + ly / 2, riser["top_z"] - riser["height"] / 2),
                       (lx, ly, riser["height"]), (0.62, 0.47, 0.30, 0.35)))
+        # The paper under each floor tag (A4 in its tile corner): what the wheels avoid.
+        sheet_w, sheet_h = cell["tiles"].get("sheet", (0.210, 0.297))
+        k = 0
+        for tag in self.map.tags.values():
+            if "sheet_corner" not in tag:
+                continue
+            left, top = tag["sheet_corner"]
+            outline = self._marker("sheets", k, Marker.LINE_STRIP)
+            outline.scale.x = 0.006
+            outline.color.r, outline.color.g, outline.color.b, outline.color.a = 1.0, 1.0, 1.0, 0.9
+            for px, py in ((left, top), (left + sheet_w, top), (left + sheet_w, top - sheet_h), (left, top - sheet_h), (left, top)):
+                outline.points.append(_point(px, py, 0.003))
+            add(outline)
+            k += 1
         sx, sy = cell["stand_xy"]
         ss = cell["stand_size"]
         add(self._box("stand", 0, (sx, sy, ss[2] / 2), ss, (0.6, 0.6, 0.6, 0.8)))

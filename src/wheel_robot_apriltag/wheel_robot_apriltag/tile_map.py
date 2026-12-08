@@ -9,10 +9,20 @@ The drive loop (``navigate.AprilTagNavigate._drive``) slides along one world
 axis at a time while holding the heading, and yaws only in place. ``plan``
 returns exactly that: one or two segments of axis-aligned corner points, each
 driven at one heading, with a yaw in place before each segment and at the goal.
+
+Paper on the floor: every floor tag is an A4 sheet in its tile corner. With
+``avoid_sheets`` the planner keeps the four wheels off the sheets where it
+can: grid nodes that put a wheel's contact circle (``wheel_contact`` +
+``sheet_margin`` from a sheet edge) on paper cost more, it tries every
+heading for the drive (lanes between the sheets open up only for some), and
+it scores routes by length + turning + metres of wheel on paper (turning in
+place scrubs the paper, so those arcs count too). ``Plan.exposure`` says how
+much is left and where.
 """
 
 import heapq
 import json
+import numpy as np
 import math
 import re
 from dataclasses import dataclass, field
@@ -44,6 +54,7 @@ class Plan:
     segments: list
     goal_yaw: float
     notes: list = field(default_factory=list)
+    exposure: dict = field(default_factory=dict)  # wheel-on-paper report (TileMap.exposure)
 
     @property
     def waypoints(self):
@@ -56,6 +67,15 @@ class Plan:
 
 class NoRoute(Exception):
     pass
+
+
+try:  # wheel module positions (x, y) in base_link, shared with the swerve controller
+    from wheel_robot_nav.kinematics import MODULES as _MODULES
+
+    WHEEL_OFFSETS = tuple((float(m[2]), float(m[3])) for m in _MODULES)
+except ImportError:  # running outside ROS
+    WHEEL_OFFSETS = ((0.23, 0.218), (0.23, -0.218), (-0.23, -0.218), (-0.23, 0.218))
+WHEEL_TURN_RADIUS = math.hypot(*WHEEL_OFFSETS[0])
 
 
 # -- geometry -------------------------------------------------------------------------
@@ -148,6 +168,20 @@ class TileMap:
             "stand": (sx - sw / 2.0, sy - sh / 2.0, sx + sw / 2.0, sy + sh / 2.0),
         }
         self.stops = {stop["name"]: stop for stop in self.cell["stops"]}
+        # Floor sheets (paper) the wheels should not roll over.
+        sheet_w, sheet_h = (float(v) for v in tiles.get("sheet", (0.210, 0.297)))
+        self.sheet_ids = []
+        rects = []
+        for tag in self.tags.values():
+            if "sheet_corner" in tag:
+                left, top = (float(v) for v in tag["sheet_corner"])
+                self.sheet_ids.append(int(tag["id"]))
+                rects.append((left, top - sheet_h, left + sheet_w, top))
+        self.sheets = np.array(rects, float).reshape(-1, 4)
+        self.wheel_offsets = np.array(WHEEL_OFFSETS, float)
+        self.wheel_contact = 0.05  # m, tire contact (any steer angle) around the wheel centre
+        self.sheet_margin = 0.03  # m kept between that contact and a sheet edge
+        self.avoid_sheets = True
 
     # -- names ----------------------------------------------------------------------
 
@@ -211,6 +245,102 @@ class TileMap:
         n = max(1, int(abs(delta) / step))
         return min(self.clearance((x, y, start_yaw + delta * i / n)) for i in range(n + 1))
 
+    # -- paper ---------------------------------------------------------------------------
+
+    def wheel_points(self, pose):
+        """World xy of the four wheel centres, shape (4, 2)."""
+        c, s = math.cos(pose[2]), math.sin(pose[2])
+        R = np.array([[c, -s], [s, c]])
+        return self.wheel_offsets @ R.T + np.array(pose[:2], float)
+
+    def _sheet_distance(self, points):
+        """Distance from each point (N, 2) to each sheet (M): shape (N, M)."""
+        if not len(self.sheets):
+            return np.full((len(points), 0), np.inf)
+        p = np.asarray(points, float)[:, None, :]
+        lo = self.sheets[None, :, :2]
+        hi = self.sheets[None, :, 2:]
+        d = np.maximum(np.maximum(lo - p, 0.0), p - hi)
+        return np.hypot(d[..., 0], d[..., 1])
+
+    def wheels_on_sheets(self, pose, margin=None):
+        """``[(wheel index, sheet id)]`` of wheels whose contact (+ margin) touches a sheet.
+
+        ``margin=0`` asks whether the tire actually touches the paper.
+        """
+        reach = self.wheel_contact + (self.sheet_margin if margin is None else margin)
+        d = self._sheet_distance(self.wheel_points(pose))
+        return [(int(w), self.sheet_ids[int(k)]) for w, k in zip(*np.nonzero(d < reach))]
+
+    def exposure(self, start, plan, step=0.01):
+        """Wheel travel on paper along ``plan`` from ``start``.
+
+        ``{"metres": float, "turn_metres": float, "sheets": [ids], "tracks": [((x0, y0), (x1, y1), sheet_id)]}``,
+        ``tracks`` being the stretches of wheel path that are on paper.
+        """
+        reach = self.wheel_contact + self.sheet_margin
+        samples = []  # (wheel xy (4, 2), metres per wheel, turning)
+
+        def translate(a, b, yaw):
+            length = math.hypot(b[0] - a[0], b[1] - a[1])
+            n = max(1, int(length / step))
+            for i in range(n + 1):
+                t = i / n
+                samples.append((self.wheel_points((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, yaw)), length / (n + 1), False))
+
+        def turn(at, a, b):
+            delta = wrap(b - a)
+            if abs(delta) < 1e-3:
+                return
+            n = max(1, int(abs(delta) * WHEEL_TURN_RADIUS / step))
+            for i in range(n + 1):
+                samples.append((self.wheel_points((at[0], at[1], a + delta * i / n)), abs(delta) * WHEEL_TURN_RADIUS / (n + 1), True))
+            samples.append(None)  # break the tracks between turning and driving
+
+        here, heading = (start[0], start[1]), start[2]
+        for yaw, points in plan.segments:
+            turn(here, heading, yaw)
+            heading = yaw
+            for point in points:
+                translate(here, point, heading)
+                samples.append(None)
+                here = point
+        turn(here, heading, plan.goal_yaw)
+        metres = turn_metres = 0.0
+        touched = set()
+        tracks = []
+        open_track = [None] * len(self.wheel_offsets)
+        for sample in samples + [None]:
+            if sample is None:
+                for w, track in enumerate(open_track):
+                    if track:
+                        tracks.append(track)
+                open_track = [None] * len(self.wheel_offsets)
+                continue
+            points, metres_each, turning = sample
+            d = self._sheet_distance(points)
+            for w in range(len(points)):
+                k = int(np.argmin(d[w])) if d.shape[1] else -1
+                on = k >= 0 and d[w, k] < reach
+                if on:
+                    sheet = self.sheet_ids[k]
+                    touched.add(sheet)
+                    if turning:
+                        turn_metres += metres_each
+                    else:
+                        metres += metres_each
+                    xy = (float(points[w, 0]), float(points[w, 1]))
+                    if open_track[w] and open_track[w][2] == sheet:
+                        open_track[w] = (open_track[w][0], xy, sheet)
+                    else:
+                        if open_track[w]:
+                            tracks.append(open_track[w])
+                        open_track[w] = (xy, xy, sheet)
+                elif open_track[w]:
+                    tracks.append(open_track[w])
+                    open_track[w] = None
+        return {"metres": metres, "turn_metres": turn_metres, "sheets": sorted(touched), "tracks": tracks}
+
     # -- routes --------------------------------------------------------------------------
 
     def plan(self, start, goal, margin=0.08, hard=0.01, turn_margin=0.012, resolution=0.05):
@@ -220,32 +350,42 @@ class TileMap:
         cost ten times more, cells closer than ``hard`` are walls. The yaw in
         place happens at the goal if it clears ``turn_margin``, else at the start.
         """
-        goal_yaw = start[2] if goal.yaw is None else goal.yaw
+        free_goal_yaw = goal.yaw is None
+        goal_yaw = start[2] if free_goal_yaw else goal.yaw
         if self.clearance((goal.x, goal.y, goal_yaw)) < hard:
             raise NoRoute(f"goal {goal.name} ({goal.x:.3f}, {goal.y:.3f}) puts the chassis on an obstacle")
         target = (goal.x, goal.y)
         options = []
-        turns = abs(wrap(goal_yaw - start[2])) > 1e-3
 
         def route(a, b, yaw):
             points = self._grid_route(a, b, yaw, margin, hard, resolution)
             return [(a[0], a[1])] + points
 
-        # Option 1: translate at the current heading, yaw at the goal.
-        if not turns or self.turn_clearance(goal.x, goal.y, start[2], goal_yaw) >= turn_margin:
+        def can_turn(at, a, b):
+            return abs(wrap(b - a)) < 1e-3 or self.turn_clearance(at[0], at[1], a, b) >= turn_margin
+
+        # One heading for the whole drive: turn in place at the start if needed,
+        # drive, turn in place at the goal if needed. With paper on the floor all
+        # four axis headings are tried too: lanes between the sheets only open
+        # up for some of them.
+        headings = [start[2]] + ([] if free_goal_yaw else [goal_yaw])
+        if self.avoid_sheets and len(self.sheets):
+            headings += [0.0, math.pi / 2, math.pi, -math.pi / 2]
+        tried = []
+        for travel in headings:
+            if any(abs(wrap(travel - t)) < 1e-3 for t in tried):
+                continue
+            tried.append(travel)
+            final = travel if free_goal_yaw else goal_yaw
+            if not can_turn(start, start[2], travel) or not can_turn(target, travel, final):
+                continue
             try:
-                options.append(Plan([(start[2], route(start, target, start[2])[1:])], goal_yaw))
+                options.append(Plan([(travel, route(start, target, travel)[1:])], final))
             except NoRoute:
                 pass
-        # Option 2: yaw first where the chassis stands, then translate at the goal heading.
-        if turns and self.turn_clearance(start[0], start[1], start[2], goal_yaw) >= turn_margin:
-            try:
-                options.append(Plan([(goal_yaw, route(start, target, goal_yaw)[1:])], goal_yaw))
-            except NoRoute:
-                pass
-        # Option 3: neither end has room to yaw (a corner tile, a park): yaw at the
+        # Neither end has room to yaw (a corner tile, a park): yaw at the
         # nearest open spot on the way (fewest extra metres), then finish at the goal heading.
-        if turns and not options:
+        if abs(wrap(goal_yaw - start[2])) > 1e-3 and not options:
             for pivot in self._pivots(start, target, start[2], goal_yaw, hard, turn_margin):
                 try:
                     first = route(start, pivot, start[2])[1:]
@@ -260,7 +400,23 @@ class TileMap:
                 f"no route to {goal.name}: the way is blocked, or the chassis has nowhere to yaw "
                 f"with {turn_margin * 100:.1f} cm to spare"
             )
-        return min(options, key=lambda p: _length([(start[0], start[1])] + p.waypoints))
+        for option in options:
+            option.exposure = self.exposure(start, option)
+        return min(options, key=lambda p: self.score(start, p))
+
+    def score(self, start, plan, turn_cost=0.15, paper_cost=10.0):
+        """Metres-equivalent: drive + 0.15 per radian turned + 10 per metre of wheel on paper."""
+        length = _length([(start[0], start[1])] + plan.waypoints)
+        turned = 0.0
+        heading = start[2]
+        for yaw, _points in plan.segments:
+            turned += abs(wrap(yaw - heading))
+            heading = yaw
+        turned += abs(wrap(plan.goal_yaw - heading))
+        paper = 0.0
+        if self.avoid_sheets and plan.exposure:
+            paper = plan.exposure["metres"] + plan.exposure["turn_metres"]
+        return length + turn_cost * turned + paper_cost * paper
 
     def _pivots(self, start, target, yaw_a, yaw_b, hard, turn_margin, step=0.2):
         """Open spots to yaw in place, fewest extra metres first."""
@@ -287,6 +443,11 @@ class TileMap:
         si, sj = xs.index(start[0]), ys.index(start[1])
         ti, tj = xs.index(target[0]), ys.index(target[1])
         cost_cache = {}
+        paper = self.avoid_sheets and len(self.sheets) > 0
+        c, s = math.cos(yaw), math.sin(yaw)
+        offsets = self.wheel_offsets @ np.array([[c, -s], [s, c]]).T
+        reach = self.wheel_contact + self.sheet_margin
+        paper_weight = 6.0  # a wheel on paper makes a step this much dearer
 
         def node_cost(i, j):
             key = (i, j)
@@ -295,7 +456,15 @@ class TileMap:
                     cost_cache[key] = 1.0
                 else:
                     gap = self.clearance((xs[i], ys[j], yaw))
-                    cost_cache[key] = None if gap < hard else (10.0 if gap < margin else 1.0)
+                    if gap < hard:
+                        cost_cache[key] = None
+                    else:
+                        cost = 10.0 if gap < margin else 1.0
+                        if paper:
+                            wheels = offsets + np.array((xs[i], ys[j]))
+                            on = int(np.count_nonzero(self._sheet_distance(wheels).min(axis=1) < reach))
+                            cost *= 1.0 + paper_weight * on
+                        cost_cache[key] = cost
             return cost_cache[key]
 
         if node_cost(ti, tj) is None:

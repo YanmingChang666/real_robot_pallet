@@ -17,10 +17,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # shellcheck source=tools/ros_env_real.sh
 source "$ROOT/tools/ros_env_real.sh"
 
-MAP_DEFAULT="$ROOT/wheel_robot_floor_tags_1x1.json"
-if [ -f "$ROOT/maps/wheel_robot_floor_tags_1x1.json" ]; then
-    MAP_DEFAULT="$ROOT/maps/wheel_robot_floor_tags_1x1.json"
-fi
+# Floor-tag map: tools/use_tag_map.sh v1|v2 (or TAG_MAP=v2 for one run).
+# shellcheck source=tools/tag_map.sh
+source "$ROOT/tools/tag_map.sh"
 
 if pgrep -f "[t]ile_nav.launch.py" >/dev/null; then
     echo "tile_nav.launch.py (sim) is running; stop it first." >&2
@@ -40,6 +39,6 @@ else
 fi
 [ -f "$ROOT/calib/front_cam.yaml" ] && CALIB_ARGS+=(front_camera_yaml:="$ROOT/calib/front_cam.yaml")
 exec ros2 launch wheel_robot_apriltag tile_nav_real.launch.py \
-    map_path:="$MAP_DEFAULT" \
+    map_path:="$MAP" \
     "${CALIB_ARGS[@]}" \
     "$@"
