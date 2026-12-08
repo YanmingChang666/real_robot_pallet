@@ -7,8 +7,8 @@ def generate_launch_description():
         [
             Node(
                 package="wheel_robot_hw",
-                executable="embodied_joint_state",
-                name="embodied_joint_state",
+                executable="w1_joint_bridge",
+                name="w1_joint_bridge",
                 output="screen",
             ),
         ]

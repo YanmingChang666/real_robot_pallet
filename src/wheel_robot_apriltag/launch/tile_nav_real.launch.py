@@ -51,7 +51,9 @@ def generate_launch_description():
             # Drive: pull drift off a leg back while driving; corner tolerance (m).
             DeclareLaunchArgument("cross_track_gain", default_value="1.0"),
             DeclareLaunchArgument("leg_pos_tol", default_value="0.03"),
-            DeclareLaunchArgument("bridge", default_value="true"),
+            # The swerve bridge writes SetMotorCmd and fights ManualMoveCmd.
+            DeclareLaunchArgument("bridge", default_value="false"),
+            DeclareLaunchArgument("manual_move", default_value="true"),
             Node(
                 package="wheel_robot_apriltag",
                 executable="apriltag_tile_localize",
@@ -117,6 +119,9 @@ def generate_launch_description():
                         "leg_pos_tol": ParameterValue(LaunchConfiguration("leg_pos_tol"), value_type=float),
                         "serve": ParameterValue(
                             LaunchConfiguration("serve"), value_type=bool
+                        ),
+                        "manual_move": ParameterValue(
+                            LaunchConfiguration("manual_move"), value_type=bool
                         ),
                     }
                 ],

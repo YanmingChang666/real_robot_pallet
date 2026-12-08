@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
 # Head-D435 mount calibration against the chassis camera, using the wall + floor
 # calibration tags (IDs 400-403 on the wall, 410-415 on the floor; sheets in
-# docs/calib_tags_A4.pdf). Needs both cameras and the EAI bridge (torso joint
-# states) running.
+# docs/calib_tags_A4.pdf). Needs both cameras and tools/w1_joint_bridge.sh
+# (torso joint states on /joint_states). The node does not move the waist.
 #
 #   tools/calibrate_d435.sh check       # daily, ~30 s: park facing the wall 0.9-1.4 m away, hold still
 #   tools/calibrate_d435.sh calibrate   # ~15 min: drive between stops; captures are automatic
 #   tools/calibrate_d435.sh solve       # re-solve the last calibrate session (no robot needed)
 #   tools/calibrate_d435.sh lens        # once: chassis-camera lens calibration with a checkerboard
 #
-# Extra ROS arguments pass through, e.g.
-#   tools/calibrate_d435.sh calibrate -p torso_offsets:="0.03,0,0;0,-0.05,0;0,0,0.12"
-# (the waist then steps through those lift/pitch/yaw offsets at every stop and returns).
+# Extra ROS arguments pass through. Move the waist by hand between stops when
+# you want those poses in the captures.
 #
 # Results in calib/: d435_calib.json (used by tile_nav_real.sh / tile_view_real.sh),
 # front_cam.yaml (lens), captures/ (raw data), history/ (previous calibrations).

@@ -21,7 +21,7 @@ footprint is drawn. ``robot_model:=true`` insists, ``false`` skips, ``auto``
 
     source tools/ros_env_real.sh
     tools/tile_nav_d435.sh          # localization + wheel bridge
-    tools/eai_bridge.sh             # arms/torso joint_states (optional but needed for arms)
+    tools/w1_joint_bridge.sh        # arm, waist, and lift joint states
     tools/tile_view_real.sh         # this view
 
 The camera_front pose comes from the tag map (cameras.front_cam), the same one

@@ -1,6 +1,6 @@
 """Recent torso joint states, to place the head D435 at an image's stamp.
 
-``/joint_states`` from embodiedStation is polled over HTTP (~10 Hz), so the
+``/joint_states`` from ``tools/w1_joint_bridge.sh`` arrives at about 20 Hz, so the
 newest sample is usually not the one that matches an image. While the waist
 moves, using it anyway turns the joint speed times the latency into a camera
 pose error. This buffer interpolates the joints at the image stamp and says

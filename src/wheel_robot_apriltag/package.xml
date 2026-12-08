@@ -21,6 +21,7 @@
   <exec_depend>python3-opencv</exec_depend>
   <exec_depend>rviz2</exec_depend>
   <exec_depend>wheel_robot_nav</exec_depend>
+  <exec_depend>move</exec_depend>
   <exec_depend>wheel_robot_stack</exec_depend>
 
   <export>

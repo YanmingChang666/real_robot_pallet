@@ -10,10 +10,9 @@ Modes (parameter ``mode``)
   ``target_captures``. Ctrl-C solves early (at least ``min_captures``).
 * ``solve``: re-solve the saved captures file without the robot.
 
-Nothing here commands the chassis. With ``torso_offsets`` (e.g.
-``"0.03,0,0;0,-0.05,0;0,0,0.12"`` = lift m, pitch rad, yaw rad per pose) it
-also steps the waist at each stop through /eai/torso_command, capturing each
-pose, and returns it; the waist only moves when that is set.
+Nothing here commands the chassis or the waist. Torso joint feedback comes
+from ``/joint_states`` (``tools/w1_joint_bridge.sh``). Move the waist by hand
+between stops when you want those poses in the calibration.
 """
 
 import collections
@@ -107,8 +106,6 @@ class D435CalibNode(Node):
         p("min_move", 0.08)
         p("min_turn_deg", 6.0)
         p("min_joint_change", 0.03)
-        p("torso_offsets", "")
-        p("torso_topic", "/eai/torso_command")
         p("max_planar_mm", 10.0)
         p("max_yaw_deg", 0.3)
         p("holdout_every", 5)
@@ -144,9 +141,6 @@ class D435CalibNode(Node):
             chain_urdf=str(self.chain.path),
         )
         self.signatures = []  # (front wall-tag poses by id, joints, chassis-only?)
-        self.torso_plan = []
-        self.torso_home = None
-        self.torso_target = None
         self.last_report = 0.0
         self.result = None
         if self.mode == "check":
@@ -165,10 +159,7 @@ class D435CalibNode(Node):
             if info_topic:
                 self.create_subscription(CameraInfo, info_topic, self.cams[name].on_info, sensor)
         self.create_subscription(JointState, str(g("joint_states_topic")), self._on_joints, 20)
-        self.torso_pub = self.create_publisher(JointState, str(g("torso_topic")), 10)
         self.create_timer(0.2, self._tick)
-        offsets = [o for o in str(g("torso_offsets")).split(";") if o.strip()]
-        self.torso_offsets = [dict(zip(self.chain.names, (float(v) for v in o.split(",")))) for o in offsets]
         self._say(
             f"mode {self.mode}: tags {sorted(self.ids)}; torso joints {self.chain.names} from "
             f"{g('joint_states_topic')}; result {self.output}"
@@ -176,9 +167,8 @@ class D435CalibNode(Node):
         if self.mode == "calibrate":
             self._say(
                 "Drive the chassis between stops facing the calibration wall, 0.9-1.5 m away, sideways +/-0.2 m, "
-                "turned up to +/-15 deg. Stop for ~2 s at each; capture is automatic."
-                + (" The waist steps through torso_offsets at each stop." if self.torso_offsets else
-                   " Also change the waist pose between some stops (lift/pitch/yaw) so the mount separates from the joints.")
+                "turned up to +/-15 deg. Stop for ~2 s at each; capture is automatic. "
+                "Also change the waist pose between some stops (lift/pitch/yaw) so the mount separates from the joints."
             )
         else:
             self._say("Park facing the calibration wall 0.9-1.4 m away and hold still.")
@@ -258,7 +248,7 @@ class D435CalibNode(Node):
             return
         if self.joints is None and not bool(self.get_parameter("assume_zero_joints").value):
             self._nag(f"waiting for torso joint states on {self.get_parameter('joint_states_topic').value} "
-                      "(EAI bridge running?)")
+                      "(tools/w1_joint_bridge.sh running?)")
             return
         if any(c.K is None for c in self.cams.values()):
             self._nag("waiting for images from both cameras")
@@ -273,12 +263,6 @@ class D435CalibNode(Node):
                       f"now front {sorted(front)}, D435 {sorted(d435)}")
             return
         joints = self._current_joints()
-        if self.torso_target is not None:
-            if any(abs(joints[n] - self.torso_target[n]) > 0.01 for n in self.chain.names):
-                return  # still moving to the commanded waist pose
-            self._take(front, d435, joints, chassis_only=False, force=True)
-            self._next_torso()
-            return
         poses = self._wall_poses(wall)
         novel, chassis_moved = self._novel(poses, joints)
         need = int(self.get_parameter("check_captures" if self.mode == "check" else "target_captures").value)
@@ -287,11 +271,7 @@ class D435CalibNode(Node):
                 self._take(front, d435, joints, chassis_only=True, force=True)
         elif novel:
             self._take(front, d435, joints, chassis_only=chassis_moved)
-            if chassis_moved and self.torso_offsets:
-                self.torso_home = joints
-                self.torso_plan = list(self.torso_offsets)
-                self._next_torso()
-        if len(self.session.captures) >= need and self.torso_target is None:
+        if len(self.session.captures) >= need:
             self.finish()
 
     def _nag(self, text):
@@ -355,28 +335,6 @@ class D435CalibNode(Node):
             data["cameras"][name]["source"] = cam.get("source")
         self.captures_file.parent.mkdir(parents=True, exist_ok=True)
         self.captures_file.write_text(json.dumps(data))
-
-    def _next_torso(self):
-        if self.torso_plan:
-            offset = self.torso_plan.pop(0)
-            self.torso_target = {n: self.torso_home[n] + offset.get(n, 0.0) for n in self.chain.names}
-        elif self.torso_home is not None and self.torso_target is not None:
-            self.torso_target = None
-            target, self.torso_home = self.torso_home, None
-            self._command_torso(target)
-            self._say("waist back to its pose at this stop; drive to the next stop")
-            return
-        else:
-            self.torso_target = None
-            return
-        self._command_torso(self.torso_target)
-
-    def _command_torso(self, target):
-        msg = JointState()
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.name = list(self.chain.names)
-        msg.position = [float(target[n]) for n in self.chain.names]
-        self.torso_pub.publish(msg)
 
     def _coverage(self):
         """Which distances, angles and waist poses are still missing."""

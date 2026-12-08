@@ -9,7 +9,7 @@ import math
 import time
 
 import rclpy
-from geometry_msgs.msg import PoseStamped, Twist
+from geometry_msgs.msg import PoseStamped, Twist, TwistStamped
 from nav_msgs.msg import Odometry, Path
 from rclpy.duration import Duration
 from rclpy.node import Node
@@ -43,8 +43,18 @@ class AprilTagNavigate(Node):
         self.steer_hold = [0.0, 0.0, 0.0, 0.0]
         # Staged navigation sets this so Nav2's swerve node stays the only
         # wheel publisher. Direct joint commands would fight /cmd_vel.
-        self.via_cmd_vel = False
+        # Real chassis: body twist on /move/ManualMoveCmd. The Linkhou controller
+        # steers and drives; SetMotorCmd cannot spin the wheels while the steer
+        # angles differ.
+        self.declare_parameter("manual_move", False)
+        self.declare_parameter("manual_max_linear", 0.15)
+        self.declare_parameter("manual_max_yaw", 0.35)
+        self.manual_move = bool(self.get_parameter("manual_move").value)
+        self.via_cmd_vel = self.manual_move
         self.cmd_pub = None
+        if self.manual_move:
+            self.cmd_pub = self.create_publisher(TwistStamped, "/move/ManualMoveCmd", 10)
+            self._prepare_manual_move()
         self.steer_pub = self.create_publisher(JointState, "isaac_wheel_steer", 10)
         self.drive_pub = self.create_publisher(JointState, "isaac_wheel_drive", 10)
         self.path_pub = self.create_publisher(Path, "apriltag/path", 10)
@@ -353,7 +363,44 @@ class AprilTagNavigate(Node):
             angles.append(positions[steer_name])
         return angles
 
+    def _prepare_manual_move(self):
+        from move.srv import SetControlMode, SetParkingMode
+
+        mode = self.create_client(SetControlMode, "/move/SetControlMode")
+        if not mode.wait_for_service(timeout_sec=5.0):
+            self.get_logger().error("move/SetControlMode is not available")
+            return
+        request = SetControlMode.Request()
+        request.mode = 1
+        future = mode.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=5.0)
+        if future.done() and future.result() is not None:
+            result = future.result()
+            self.get_logger().info(f"SetControlMode manual: {result.error_code} {result.error_msg}")
+        parking = self.create_client(SetParkingMode, "/move/SetParkingMode")
+        if not parking.wait_for_service(timeout_sec=5.0):
+            self.get_logger().error("move/SetParkingMode is not available")
+            return
+        request = SetParkingMode.Request()
+        request.enable = False
+        future = parking.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=5.0)
+        if future.done() and future.result() is not None:
+            result = future.result()
+            self.get_logger().info(f"SetParkingMode off: {result.error_code} {result.error_msg}")
+
     def _send_twist(self, forward, lateral, turn):
+        if self.manual_move:
+            cap = float(self.get_parameter("manual_max_linear").value)
+            yaw_cap = float(self.get_parameter("manual_max_yaw").value)
+            msg = TwistStamped()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = "base_link"
+            msg.twist.linear.x = max(-cap, min(cap, float(forward)))
+            msg.twist.linear.y = max(-cap, min(cap, float(lateral)))
+            msg.twist.angular.z = max(-yaw_cap, min(yaw_cap, float(turn)))
+            self.cmd_pub.publish(msg)
+            return
         twist = Twist()
         twist.linear.x = float(forward)
         twist.linear.y = float(lateral)

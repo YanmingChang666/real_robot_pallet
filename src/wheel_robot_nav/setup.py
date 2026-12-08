@@ -41,6 +41,7 @@ setup(
             "scan_cloud = wheel_robot_nav.scan_cloud:main",
             "tuck_arms = wheel_robot_nav.tuck_arms:main",
             "linkhou_swerve_bridge = wheel_robot_nav.linkhou_swerve_bridge:main",
+            "cmd_vel_motor = wheel_robot_nav.cmd_vel_motor:main",
         ],
     },
 )

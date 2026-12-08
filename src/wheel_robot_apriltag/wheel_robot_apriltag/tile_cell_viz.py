@@ -14,7 +14,7 @@ Publishes
   ``d435_optical`` / ``front_cam_optical``, on the Linkhou robot the driver's
   ``camera_front``), and ``world`` -> ``pallet_map`` (where the map puts the pallet).
 * With ``joint_relay``: ``joint_states_in`` (Isaac: ``/isaac_joint_states``,
-  real robot: the EAI bridge's ``/joint_states``) re-stamped with this node's
+  real robot: ``/joint_states`` from ``tools/w1_joint_bridge.sh``) re-stamped with this node's
   clock on ``/tile_view/joint_states``, for a ``robot_state_publisher``
   whose transforms must share a time base with the localizer's. With
   ``urdf_path``, joints the source does not publish (the wheels on the real

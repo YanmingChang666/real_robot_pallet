@@ -8,12 +8,10 @@ one after the other.
 Real NX hardware (in progress)
 ------------------------------
 * Chassis navigation already uses ``isaac_wheel_*`` → ``linkhou_swerve_bridge``.
-* Dual-arm / torso: run ``tools/eai_bridge.sh`` and command via
-  ``/eai/arm_command`` / ``/eai/torso_command`` (HTTP to EAI-PX :8800).
-* Suction topics ``left_suction_cmd`` / ``right_suction_cmd`` are accepted by
-  the bridge in **simulate** mode only until real IO is wired.
-* Full MoveIt → EAI trajectory replacement is not done yet; use
-  ``navigate_only:=true`` for chassis-only trials on the real robot.
+* Arm, waist, and lift feedback: ``tools/w1_joint_bridge.sh`` publishes
+  ``/joint_states``. This node only reads that topic; it does not command
+  the real arms or waist.
+* Use ``navigate_only:=true`` for chassis-only trials on the real robot.
 """
 
 import math

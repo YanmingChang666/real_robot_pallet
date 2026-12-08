@@ -20,10 +20,6 @@ if [ -z "${CYCLONEDDS_URI:-}" ]; then
         export CYCLONEDDS_URI="file://$_ROS_ENV_REAL_ROOT/config/cyclonedds.xml.example"
     fi
 fi
-# EAI-PX Backend on this NX (arms / torso). Chassis stays on Cyclone domain 0.
-export EAI_PX_URL="${EAI_PX_URL:-http://127.0.0.1:8800}"
-export EAI_PX_OWNER="${EAI_PX_OWNER:-real_robot_pallet}"
-
 unset FASTRTPS_DEFAULT_PROFILES_FILE
 
 set +u

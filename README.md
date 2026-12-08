@@ -3,7 +3,7 @@
 ROS 2 workspace for palletizing on a **Linkhou real robot + local NX (192.168.254.101)**.
 
 - **Chassis**: Cyclone DDS domain `0` ↔ `192.168.254.100`
-- **Arms / torso**: EAI-PX Backend HTTP (default `http://127.0.0.1:8800`, internal domain 76)
+- **Arms / waist / lift**: W1 drivers on FastRTPS domain `21`; `tools/w1_joint_bridge.sh` republishes them as `/joint_states` on domain `0`
 
 ## Packages
 
@@ -12,17 +12,17 @@ ROS 2 workspace for palletizing on a **Linkhou real robot + local NX (192.168.25
 | `src/driver` | Linkhou `SetMotorCmd` / `MotorsData` messages |
 | `src/wheel_robot_apriltag` | Floor-tile AprilTag localization + chassis navigation (`tile_nav_real`) |
 | `src/wheel_robot_nav` | Swerve bridge, sensor RViz |
-| `src/wheel_robot_hw` | **EAI-PX dual-arm / torso HTTP bridge** (suction cups simulated for now) |
+| `src/wheel_robot_hw` | Read-only W1 arm, waist, and lift → `/joint_states` |
 | `src/wheel_robot_stack` | Pallet patterns / `stack_boxes` (still includes a MoveIt sim path; the real robot uses the bridge first) |
 | `config/cyclonedds.xml` | **NX NIC `enP1p1s0` config** |
-| `tools/` | Environment, build, visualization, localization, EAI bridge |
+| `tools/` | Environment, build, visualization, localization, W1 joint bridge |
 
 ## Dependencies
 
 - Ubuntu 22.04 + ROS 2 Humble  
 - `ros-humble-rmw-cyclonedds-cpp`, `cv_bridge`, OpenCV, NumPy, AprilTag  
 - Local `/home/nvidia/cyclonedds.xml`, or the repo copy at `config/cyclonedds.xml`  
-- Arms: EAI-PX `deploy/nx/start.sh` has started the Backend
+- Arms, waist, and lift: the W1 drivers in `~/w1-deploy` are already publishing `/W1/arm/state` and `/W1/body/state`
 
 ## Build
 
@@ -46,9 +46,7 @@ source tools/ros_env_real.sh
 | Preview a route (robot stays still; RViz shows the wheel tracks, red = on a tag sheet) | `START=pickup tools/preview_route_real.sh "park_west_1;park_far_2"` |
 | Navigation | `tools/tile_nav_real.sh navigate:=true goals:="C2@0"` (routes keep the wheels off the tag sheets where possible; `avoid_sheets:=false` for the old routes) |
 | Optional head D435 | `tools/tile_nav_real.sh d435_image:=/camera/camera/color/image_raw d435_info:=/camera/camera/color/camera_info` |
-| EAI dual-arm bridge | `tools/eai_bridge.sh` |
-| Enable arms | `ros2 service call /eai_px_bridge/enable_arms std_srvs/srv/Trigger {}` |
-| Send a joint command | `ros2 topic pub --once /eai/arm_command sensor_msgs/msg/JointState "{name: ['Link1_L_joint'], position: [0.0]}"` |
+| Arm, waist, and lift in RViz | `tools/w1_joint_bridge.sh` |
 
 Localization subscribes only to the chassis front camera `/driver/camera/camera_front/image/Data` (Best Effort) by default. Without `camera_info`, it uses the map intrinsics and scales them to the first frame's resolution.
 
@@ -81,10 +79,9 @@ chassis is known) as the reference. Localization then places the D435 from the t
    Pick a corner where they can stay; they must not move between calibrations.
 2. Chassis camera lens (the Linkhou driver has no `camera_info`): `tools/calibrate_d435.sh lens` with a
    printed checkerboard (`BOARD_SIZE=8x6 BOARD_SQUARE=0.025` by default) → `calib/front_cam.yaml`.
-3. `tools/calibrate_d435.sh calibrate` with both cameras and `tools/eai_bridge.sh` running. Drive the chassis
+3. `tools/calibrate_d435.sh calibrate` with both cameras and `tools/w1_joint_bridge.sh` running. Drive the chassis
    between stops facing the wall, 0.9–1.5 m away, sideways ±0.2 m, turned up to ±15°; stop ~2 s at each.
-   Captures are automatic and the node prints what is still missing. Vary the waist between stops, or pass
-   `-p torso_offsets:="0.03,0,0;0,-0.05,0;0,0,0.12"` to step it automatically at each stop.
+   Captures are automatic and the node prints what is still missing. Move the waist by hand between some stops.
    It solves at 24 captures (Ctrl-C solves early) and writes `calib/d435_calib.json`.
 
 **Every day** – `tools/start_tile_nav.sh`: park facing the wall 0.9–1.4 m away first. It runs
@@ -92,7 +89,7 @@ chassis is known) as the reference. Localization then places the D435 from the t
 `tile_nav_real.sh` with the calibration. If the check fails it offers to recalibrate.
 `SKIP_D435_CHECK=1 tools/start_tile_nav.sh` skips the check.
 
-**While the torso moves (palletizing)** – run `tools/embodied_joints.sh` so the waist joints are on
+**While the torso moves (palletizing)** – run `tools/w1_joint_bridge.sh` so the waist joints are on
 `/joint_states`. Localization reads the joints at each D435 image's stamp, and uses a D435 image only when
 the torso was still for 0.3 s before it (`d435_still_window`, `d435_still_deg`, `d435_still_mm`). Otherwise its
 tags show as "torso moving" in `/apriltag/status`, and the chassis camera and wheel odometry hold the pose.
@@ -109,14 +106,14 @@ Look at the pallet with the torso still before each place.
 
 ## Real-robot status
 
-1. **Working**: Cyclone connectivity, camera/lidar RViz, AprilTag localization skeleton, swerve bridge, EAI HTTP bridge (claim / joint_states / arm and torso command)  
+1. **Working**: Cyclone connectivity, camera/lidar RViz, AprilTag localization skeleton, swerve bridge, W1 joint feedback on `/joint_states`  
 2. **Needs calibration**: `base_link → camera_front` extrinsics (static TF in `sensor_view_real.launch.py`)  
-3. **Not done**: real suction-cup IO; replace the full MoveIt path in `stack_boxes` with EAI trajectory execution (migrate step by step via `/eai/arm_command`)
+3. **Not done**: real suction-cup IO; commanding the real arms from `stack_boxes`
 
 ## Domain isolation
 
 | Link | Middleware |
 |------|--------|
 | Linkhou `/driver/*`, this stack's navigation | Cyclone, `ROS_DOMAIN_ID=0` |
-| Marvin dual arms (inside EAI) | FastDDS domain 76 (Backend/bridge only) |
-| This stack ↔ arms | **HTTP `:8800`** (`wheel_robot_hw`). Do not mix two DDS domains in the same process. |
+| W1 arm and body drivers | FastRTPS, `ROS_DOMAIN_ID=21` |
+| This stack ↔ arm, waist, lift | `tools/w1_joint_bridge.sh` reads domain 21 and publishes `/joint_states` on domain 0. One process does not mix the two middlewares. |
