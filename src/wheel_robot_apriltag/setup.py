@@ -19,7 +19,7 @@ setup(
         ),
         (
             "share/" + package_name + "/config",
-            ["config/tile_view.rviz", "config/tile_view_real.rviz", "config/calib_targets.json", "config/torso_chain.urdf", "config/localize_d435.rviz"],
+            ["config/tile_view.rviz", "config/tile_view_real.rviz", "config/calib_watch.rviz", "config/calib_targets.json", "config/torso_chain.urdf", "config/localize_d435.rviz"],
         ),
     ],
     install_requires=["setuptools"],

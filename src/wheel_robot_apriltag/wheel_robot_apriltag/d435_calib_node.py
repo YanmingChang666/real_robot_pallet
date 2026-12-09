@@ -17,6 +17,10 @@ Modes (parameter ``mode``)
   the tags are lost). It solves after ``target_captures`` (default: every station).
   Ctrl-C solves early (at least ``min_captures``).
 * ``solve``: re-solve the saved captures file without the robot.
+* ``watch``: do not capture or solve. Move the chassis anywhere the tags are
+  visible; RViz shows both cameras, the tags, the view cones and the distance
+  to each tag. With ``calib/d435_calib.json`` it also prints how far the two
+  cameras disagree (the calibration accuracy).
 
 The waist is never commanded. Its joint values are read from ``joint_states_topic``
 (or ``fixed_joints``, e.g. ``"0.0,0.0,0.0"`` = lift m, pitch rad, yaw rad) and
@@ -35,15 +39,19 @@ from pathlib import Path
 import numpy as np
 import rclpy
 import yaml
-from geometry_msgs.msg import Twist, TwistStamped
+from geometry_msgs.msg import Point, TransformStamped, Twist, TwistStamped
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image, JointState
+from std_msgs.msg import String
+from tf2_ros import TransformBroadcaster
+from visualization_msgs.msg import Marker, MarkerArray
 
 from wheel_robot_apriltag import calib_layout
 from wheel_robot_apriltag import d435_calib as dc
 from wheel_robot_apriltag.localize import _gray
 from wheel_robot_apriltag.tag_fusion import Detector, camera_in_base, default_intrinsics
+import cv2
 from wheel_robot_apriltag.urdf_chain import CONFIG_DIR, Chain
 
 TARGETS = CONFIG_DIR / "calib_targets.json"
@@ -193,21 +201,35 @@ class D435CalibNode(Node):
         self.phase = "slide"
         self.goal_index = None
         self.settle_since = None
+        self.mount = None
+        self.solved_tags = {}
+        self.last_accuracy = 0.0
+        self.view_pub = None
         if self.mode == "check":
             if self.output is None or not self.output.exists():
                 self.get_logger().error(f"no calibration at {self.output}: run calibrate first")
                 self.done, self.exit_code = True, 2
                 return
             self.result = json.loads(self.output.read_text())
-        sensor = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
+        elif self.output is not None and self.output.exists() and self.mode in ("watch", "calibrate"):
+            self.mount, self.result = dc.load_mount(self.output)
+            self.solved_tags = {int(k): np.array(v, float) for k, v in self.result.get("tags", {}).items()}
+        # The chassis camera is best-effort. The RealSense D435 is reliable;
+        # a best-effort subscription receives one frame and then nothing.
         for name, image_param, info_param in ((dc.FRONT, "front_image", "front_info"), (dc.D435, "d435_image", "d435_info")):
             image_topic = _topic(g(image_param))
             if not image_topic:
                 raise RuntimeError(f"{image_param} is empty: both cameras are needed")
+            reliability = ReliabilityPolicy.RELIABLE if name == dc.D435 else ReliabilityPolicy.BEST_EFFORT
+            sensor = QoSProfile(depth=2, reliability=reliability, history=HistoryPolicy.KEEP_LAST)
             self.create_subscription(Image, image_topic, lambda m, n=name: self._on_image(n, m), sensor)
             info_topic = _topic(g(info_param))
             if info_topic:
                 self.create_subscription(CameraInfo, info_topic, self.cams[name].on_info, sensor)
+        if self.mode in ("watch", "calibrate"):
+            self.tf_broadcaster = TransformBroadcaster(self)
+            self.view_pub = self.create_publisher(MarkerArray, "calib/view", 10)
+            self.accuracy_pub = self.create_publisher(String, "calib/accuracy", 10)
         if self.fixed_joints is None:
             self.create_subscription(JointState, str(g("joint_states_topic")), self._on_joints, 20)
         self.manual_move = bool(g("manual_move"))
@@ -232,6 +254,9 @@ class D435CalibNode(Node):
                 + (f"Driving the chassis on {'/move/ManualMoveCmd' if self.manual_move else g('cmd_topic')} at <= {g('max_speed')} m/s: keep a hand on the e-stop."
                    if self.drive else "Drive to each station and stop ~2 s; capture is automatic.")
             )
+        elif self.mode == "watch":
+            source = f"using {self.output}" if self.mount is not None else "no calib/d435_calib.json yet: tags and distances only"
+            self._say(f"Move freely while both cameras see the tags. RViz fixed frame is calib. {source}")
         else:
             self._say("Park facing the calibration wall, base_link 1.1-1.5 m from it, and hold still.")
 
@@ -345,6 +370,11 @@ class D435CalibNode(Node):
     def _tick(self):
         if self.done:
             return
+        if self.mode == "watch":
+            self._live_view()
+            return
+        if self.mode == "calibrate":
+            self._live_view()
         if self.fixed_joints is None and self.joints is None:
             self._stop()
             self._nag(f"waiting for waist joint states on {self.get_parameter('joint_states_topic').value} "
@@ -466,6 +496,181 @@ class D435CalibNode(Node):
 
     def _stop(self):
         self._publish(0.0, 0.0, 0.0)
+
+    def _tag_pose(self, tag):
+        if tag in self.solved_tags:
+            return self.solved_tags[tag]
+        return self.session.nominal.get(tag)
+
+    def _d435_in_base(self):
+        """``(base_T_d435, from_calibration)``. Map pose when no mount or no waist joints."""
+        joints = self.fixed_joints if self.fixed_joints is not None else self.joints
+        if self.mount is not None and joints is not None:
+            return self.chain.transform(self._current_joints()) @ self.mount, True
+        return camera_in_base(self.cams[dc.D435].map_camera), False
+
+    def _latest(self, name):
+        buffer = self.frames[name]
+        return None if not buffer else buffer[-1][1]
+
+    def _range_m(self, corners, size, camera):
+        if camera.K is None:
+            return None
+        distortion = np.zeros(5) if camera.D is None else np.asarray(camera.D, float)
+        ok, _rvec, tvec = cv2.solvePnP(
+            dc.tag_corners(size).astype(np.float32),
+            np.asarray(corners, np.float32).reshape(4, 2),
+            np.asarray(camera.K, float),
+            distortion,
+            flags=cv2.SOLVEPNP_IPPE,
+        )
+        return None if not ok else float(np.linalg.norm(tvec))
+
+    def _send_tf(self, parent, child, matrix):
+        message = TransformStamped()
+        message.header.stamp = self.get_clock().now().to_msg()
+        message.header.frame_id = parent
+        message.child_frame_id = child
+        message.transform.translation.x = float(matrix[0, 3])
+        message.transform.translation.y = float(matrix[1, 3])
+        message.transform.translation.z = float(matrix[2, 3])
+        quat = dc.quat_from_matrix(matrix[:3, :3])
+        message.transform.rotation.x, message.transform.rotation.y, message.transform.rotation.z, message.transform.rotation.w = (
+            float(v) for v in quat
+        )
+        return message
+
+    def _marker(self, ns, mid, kind, frame="calib"):
+        marker = Marker()
+        marker.header.frame_id = frame
+        marker.header.stamp = self.get_clock().now().to_msg()
+        marker.ns, marker.id, marker.type, marker.action = ns, mid, kind, Marker.ADD
+        marker.pose.orientation.w = 1.0
+        marker.scale.x = marker.scale.y = marker.scale.z = 0.02
+        marker.color.a = 1.0
+        return marker
+
+    def _frustum(self, mid, frame, camera_meta, color):
+        width = float(camera_meta.get("width", 1280))
+        height = float(camera_meta.get("height", 720))
+        half_w = math.tan(math.radians(float(camera_meta.get("hfov_deg", 70))) / 2.0)
+        vfov = camera_meta.get("vfov_deg")
+        half_h = math.tan(math.radians(float(vfov)) / 2.0) if vfov else half_w * height / width
+        depth = 0.35
+        marker = self._marker("frustum", mid, Marker.LINE_LIST, frame)
+        marker.scale.x = 0.006
+        marker.color.r, marker.color.g, marker.color.b = color
+        corners = [Point(x=sx * half_w * depth, y=sy * half_h * depth, z=depth) for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+        origin = Point(x=0.0, y=0.0, z=0.0)
+        for index, corner in enumerate(corners):
+            marker.points += [origin, corner, corner, corners[(index + 1) % 4]]
+        return marker
+
+    def _live_view(self):
+        """TF, tag rays and the two-camera disagreement. Safe to call every tick."""
+        if self.view_pub is None:
+            return
+        if any(cam.K is None for cam in self.cams.values()):
+            self._nag("waiting for images from both cameras")
+            return
+        front = self._latest(dc.FRONT) or {}
+        d435 = self._latest(dc.D435) or {}
+        sizes = self.session.tag_sizes
+        front_world = {tag: self._tag_pose(tag) for tag in front if self._tag_pose(tag) is not None}
+        d435_world = {tag: self._tag_pose(tag) for tag in d435 if self._tag_pose(tag) is not None}
+        front_cam, d435_cam = self.cams[dc.FRONT], self.cams[dc.D435]
+        pose_front = dc.chassis_from_wall(front, front_world, sizes, front_cam.K, front_cam.D, self.base_T_front)
+        base_T_d435, mounted = self._d435_in_base()
+        pose_d435 = dc.chassis_from_wall(d435, d435_world, sizes, d435_cam.K, d435_cam.D, base_T_d435)
+        transforms = []
+        if pose_front is not None:
+            world_T_base = dc.planar(pose_front)
+            transforms.append(self._send_tf("calib", "base_link", world_T_base))
+            transforms.append(self._send_tf("base_link", "camera_front", self.base_T_front))
+            transforms.append(self._send_tf("base_link", "d435_optical", base_T_d435))
+        if pose_d435 is not None:
+            transforms.append(self._send_tf("calib", "base_d435", dc.planar(pose_d435)))
+        for tag in self.session.nominal:
+            transforms.append(self._send_tf("calib", f"tag_{tag}", self._tag_pose(tag)))
+        if transforms:
+            self.tf_broadcaster.sendTransform(transforms)
+
+        array = MarkerArray()
+        clear = Marker()
+        clear.action = Marker.DELETEALL
+        array.markers.append(clear)
+        array.markers.append(self._frustum(0, "camera_front", front_cam.map_camera, (1.0, 0.4, 0.8)))
+        array.markers.append(self._frustum(1, "d435_optical", d435_cam.map_camera, (1.0, 0.85, 0.2)))
+        for tag in self.session.nominal:
+            pose = self._tag_pose(tag)
+            cube = self._marker("tags", int(tag), Marker.CUBE)
+            cube.pose.position.x, cube.pose.position.y, cube.pose.position.z = (float(v) for v in pose[:3, 3])
+            quat = dc.quat_from_matrix(pose[:3, :3])
+            cube.pose.orientation.x, cube.pose.orientation.y, cube.pose.orientation.z, cube.pose.orientation.w = (float(v) for v in quat)
+            cube.scale.x = cube.scale.y = float(sizes[tag])
+            cube.scale.z = 0.004
+            cube.color.r, cube.color.g, cube.color.b, cube.color.a = (0.2, 0.8, 0.3, 0.8)
+            array.markers.append(cube)
+        parts = []
+        for name, found, camera, origin in (
+            ("前相机", front, front_cam, pose_front),
+            ("D435", d435, d435_cam, pose_d435),
+        ):
+            bits = []
+            for index, (tag, corners) in enumerate(sorted(found.items())):
+                distance = self._range_m(corners, sizes.get(tag, 0.16), camera)
+                if distance is None:
+                    continue
+                bits.append(f"{tag} {distance:.2f} m")
+                pose = self._tag_pose(tag)
+                base = dc.planar(origin) if origin is not None else None
+                extrinsics = self.base_T_front if name == "前相机" else base_T_d435
+                if base is None or pose is None:
+                    continue
+                camera_xyz = (base @ extrinsics)[:3, 3]
+                ray = self._marker("rays", (0 if name == "前相机" else 100) + index, Marker.LINE_LIST)
+                ray.scale.x = 0.008
+                shared = tag in front and tag in d435
+                ray.color.r, ray.color.g, ray.color.b = (0.1, 0.9, 0.2) if shared else (1.0, 0.6, 0.1)
+                ray.points = [
+                    Point(x=float(camera_xyz[0]), y=float(camera_xyz[1]), z=float(camera_xyz[2])),
+                    Point(x=float(pose[0, 3]), y=float(pose[1, 3]), z=float(pose[2, 3])),
+                ]
+                array.markers.append(ray)
+            if bits:
+                parts.append(name + " " + ", ".join(bits))
+        limit_mm = float(self.get_parameter("max_planar_mm").value)
+        limit_yaw = float(self.get_parameter("max_yaw_deg").value)
+        if pose_front is not None and pose_d435 is not None:
+            planar_mm = math.hypot(pose_d435[0] - pose_front[0], pose_d435[1] - pose_front[1]) * 1000.0
+            yaw = abs(math.degrees(_wrap(pose_d435[2] - pose_front[2])))
+            ok = planar_mm <= limit_mm and yaw <= limit_yaw
+            if mounted:
+                kind = "标定"
+            elif self.mount is not None:
+                kind = "腰关节还没有，先按地图相机"
+            else:
+                kind = "地图名义位姿"
+            summary = f"{kind} {planar_mm:.1f} mm / {yaw:.2f}°（限度 {limit_mm:.0f} mm / {limit_yaw:.1f}°）{'通过' if ok else '超限'}"
+        elif self.mount is None:
+            summary = "还没有 calib/d435_calib.json，只显示二维码和距离"
+        else:
+            summary = "两台相机要同时看见标定码才有准确率"
+        if parts:
+            summary += " | " + " | ".join(parts)
+        text = self._marker("accuracy", 0, Marker.TEXT_VIEW_FACING)
+        anchor = pose_front if pose_front is not None else (0.0, 0.0, 0.0)
+        text.pose.position.x, text.pose.position.y, text.pose.position.z = float(anchor[0]), float(anchor[1]), 0.6
+        text.scale.z = 0.08
+        text.color.r, text.color.g, text.color.b = (0.2, 1.0, 0.3) if "通过" in summary else (1.0, 0.4, 0.2)
+        text.text = summary
+        array.markers.append(text)
+        self.view_pub.publish(array)
+        self.accuracy_pub.publish(String(data=summary))
+        now = time.monotonic()
+        if now - self.last_accuracy > 1.0:
+            self.last_accuracy = now
+            self._say(summary)
 
     def _guide(self, pose):
         k = self._next_station(pose)
