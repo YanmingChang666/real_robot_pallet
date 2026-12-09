@@ -15,6 +15,7 @@ setup(
                 "launch/tile_nav_real.launch.py",
                 "launch/tile_view.launch.py",
                 "launch/tile_view_real.launch.py",
+                "launch/calib_view.launch.py",
             ],
         ),
         (

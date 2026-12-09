@@ -32,7 +32,7 @@ if [ "${SKIP_D435_CHECK:-0}" != "1" ]; then
         fi
         case "$answer" in
             c|C)
-                "$ROOT/tools/calibrate_d435.sh" calibrate || { echo "Calibration did not pass; not starting." >&2; exit 1; } ;;
+                WATCH_AFTER=0 "$ROOT/tools/calibrate_d435.sh" calibrate || { echo "Calibration did not pass; not starting." >&2; exit 1; } ;;
             r|R)
                 echo "Starting with the old calibration." >&2 ;;
             *)

@@ -75,6 +75,25 @@ def _wrap(a):
     return math.atan2(math.sin(a), math.cos(a))
 
 
+def _movable_joints(urdf_path):
+    """Non-fixed, non-mimic joints of a URDF file ([] if unreadable)."""
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.parse(urdf_path).getroot()
+    except (OSError, ET.ParseError):
+        return []
+    return [
+        joint.attrib["name"]
+        for joint in root.findall("joint")
+        if joint.attrib.get("type") not in ("fixed", None) and joint.find("mimic") is None
+    ]
+
+
+def _vec(values, digits=3):
+    return "(" + ", ".join(f"{float(v):+.{digits}f}" for v in values) + ")"
+
+
 def describe_move(pose, goal):
     """Operator hint: how to get from ``pose`` to ``goal`` in the chassis' own terms."""
     ex, ey = goal[0] - pose[0], goal[1] - pose[1]
@@ -158,6 +177,11 @@ class D435CalibNode(Node):
         p("max_planar_mm", 10.0)
         p("max_yaw_deg", 0.3)
         p("holdout_every", 4)
+        # Robot model in RViz (tools/calibrate_d435.sh starts robot_state_publisher on
+        # /calib_view/joint_states): joint relay, and d435_optical hangs off waist_yaw_Link.
+        p("urdf_path", "")
+        p("watch_after", False)  # calibrate: after the solve, stay in watch mode with the new result
+        p("accuracy_samples", 50)  # still-chassis agreement samples kept for the statistics
         g = lambda name: self.get_parameter(name).value  # noqa: E731
         self.mode = str(g("mode"))
         self.targets = json.loads(Path(str(g("targets_path"))).read_text())
@@ -205,6 +229,13 @@ class D435CalibNode(Node):
         self.solved_tags = {}
         self.last_accuracy = 0.0
         self.view_pub = None
+        self.model_pub = None
+        self.fill_joints = []
+        self.samples = collections.deque(maxlen=max(1, int(g("accuracy_samples"))))
+        self.sample_kind = None
+        self.last_sample = 0.0
+        self.header_said = False
+        self.final_code = None  # exit code of a calibrate solve, kept through watch_after
         if self.mode == "check":
             if self.output is None or not self.output.exists():
                 self.get_logger().error(f"no calibration at {self.output}: run calibrate first")
@@ -230,6 +261,11 @@ class D435CalibNode(Node):
             self.tf_broadcaster = TransformBroadcaster(self)
             self.view_pub = self.create_publisher(MarkerArray, "calib/view", 10)
             self.accuracy_pub = self.create_publisher(String, "calib/accuracy", 10)
+            urdf = str(g("urdf_path")).strip()
+            if urdf:
+                self.fill_joints = _movable_joints(urdf)
+                self.model_pub = self.create_publisher(JointState, "calib_view/joint_states", 10)
+                self._say(f"robot model from {urdf}: d435_optical is drawn on {self.chain.tip} with the calibrated mount")
         if self.fixed_joints is None:
             self.create_subscription(JointState, str(g("joint_states_topic")), self._on_joints, 20)
         self.manual_move = bool(g("manual_move"))
@@ -265,7 +301,22 @@ class D435CalibNode(Node):
     def _say(self, text):
         self.get_logger().info(text)
 
+    def _relay_joints(self, names, positions):
+        """Joint states for the RViz robot model; joints nobody publishes (wheels) at 0."""
+        if self.model_pub is None:
+            return
+        names, positions = list(names), [float(v) for v in positions]
+        if len(positions) != len(names):
+            return
+        missing = [n for n in self.fill_joints if n not in names]
+        out = JointState()
+        out.header.stamp = self.get_clock().now().to_msg()
+        out.name = names + missing
+        out.position = positions + [0.0] * len(missing)
+        self.model_pub.publish(out)
+
     def _on_joints(self, msg):
+        self._relay_joints(msg.name, msg.position)
         values = {n: float(v) for n, v in zip(msg.name, msg.position) if n in self.chain.names}
         if not values:
             return
@@ -566,28 +617,100 @@ class D435CalibNode(Node):
             marker.points += [origin, corner, corner, corners[(index + 1) % 4]]
         return marker
 
+    def _poses_from(self, front, d435, base_T_d435):
+        """Chassis ``(x, y, yaw)`` from each camera's wall tags (None where it sees none).
+
+        Wall tags only: chassis_from_wall solves with IPPE, which needs coplanar
+        points, and a wall + floor mix (what the D435 sees) makes it fail.
+        """
+        sizes = self.session.tag_sizes
+        front_cam, d435_cam = self.cams[dc.FRONT], self.cams[dc.D435]
+        front = {t: c for t, c in front.items() if t in self.wall_ids}
+        d435 = {t: c for t, c in d435.items() if t in self.wall_ids}
+        front_world = {tag: self._tag_pose(tag) for tag in front if self._tag_pose(tag) is not None}
+        d435_world = {tag: self._tag_pose(tag) for tag in d435 if self._tag_pose(tag) is not None}
+        pose_front = dc.chassis_from_wall(front, front_world, sizes, front_cam.K, front_cam.D, self.base_T_front)
+        pose_d435 = dc.chassis_from_wall(d435, d435_world, sizes, d435_cam.K, d435_cam.D, base_T_d435)
+        return pose_front, pose_d435
+
+    @staticmethod
+    def _disagreement(pose_front, pose_d435):
+        planar_mm = math.hypot(pose_d435[0] - pose_front[0], pose_d435[1] - pose_front[1]) * 1000.0
+        return planar_mm, abs(math.degrees(_wrap(pose_d435[2] - pose_front[2])))
+
+    def _still_agreement(self, base_T_d435):
+        """Disagreement from the averaged corners of a still window; None while the chassis or waist moves."""
+        if not self._joints_still():
+            return None
+        front, d435 = self._stable_view(dc.FRONT), self._stable_view(dc.D435)
+        if not front or not d435:
+            return None
+        pose_front, pose_d435 = self._poses_from(front, d435, base_T_d435)
+        if pose_front is None or pose_d435 is None:
+            return None
+        return self._disagreement(pose_front, pose_d435)
+
+    def _calibration_lines(self):
+        if self.mount is None:
+            return ["no calib/d435_calib.json: the D435 sits at the map's nominal pose"]
+        r = self.result or {}
+        lines = [f"calibration {r.get('created', '?')} ({r.get('model', '')}, {r.get('captures', '?')} captures)"]
+        lines.append(f"mount {r.get('parent', self.chain.tip)} -> {r.get('child', 'd435_optical')}: "
+                     f"xyz {_vec(r.get('xyz', self.mount[:3, 3]))} m, rpy {_vec(r.get('rpy_deg', dc._rpy(self.mount)), 2)} deg")
+        rms = r.get("rms_px") or {}
+        rms_text = ", ".join(f"{k} {v:.2f}" for k, v in rms.items() if isinstance(v, (int, float))) or "?"
+        v = r.get("validation") or {}
+        if v.get("captures") and v.get("planar_mm") and v.get("yaw_deg"):
+            lines.append(f"solve: reprojection rms {rms_text} px; held-out {v['captures']} captures "
+                         f"max {v['planar_mm']['max']:.1f} mm / {v['yaw_deg']['max']:.2f} deg "
+                         f"({'PASS' if r.get('validation_ok') else 'FAIL'})")
+        else:
+            lines.append(f"solve: reprojection rms {rms_text} px; no held-out check")
+        return lines
+
+    def _waist_line(self):
+        """Note when the waist is away from the pose the calibration was taken at."""
+        if self.mount is None or not self.result or (self.fixed_joints is None and self.joints is None):
+            return None
+        calibrated = self.result.get("waist_joints") or {}
+        now = self._current_joints()
+        moved = []
+        for name, value in calibrated.items():
+            delta = now.get(name, 0.0) - float(value)
+            prismatic = any(n == name and kind == "prismatic" for n, kind, _, _ in self.chain.joints)
+            if prismatic and abs(delta) > 0.005:
+                moved.append(f"{name} {delta * 1000:+.0f} mm")
+            elif not prismatic and abs(delta) > math.radians(0.5):
+                moved.append(f"{name} {math.degrees(delta):+.1f} deg")
+        if not moved:
+            return "waist at the calibration pose"
+        return "waist moved since calibration (" + ", ".join(moved) + "): D435 placed through the URDF torso chain"
+
     def _live_view(self):
-        """TF, tag rays and the two-camera disagreement. Safe to call every tick."""
+        """TF, tag rays, the calibrated transforms and the two-camera agreement. Safe to call every tick."""
         if self.view_pub is None:
             return
+        if self.model_pub is not None and self.fixed_joints is not None:
+            self._relay_joints(list(self.fixed_joints), list(self.fixed_joints.values()))
         if any(cam.K is None for cam in self.cams.values()):
             self._nag("waiting for images from both cameras")
             return
         front = self._latest(dc.FRONT) or {}
         d435 = self._latest(dc.D435) or {}
         sizes = self.session.tag_sizes
-        front_world = {tag: self._tag_pose(tag) for tag in front if self._tag_pose(tag) is not None}
-        d435_world = {tag: self._tag_pose(tag) for tag in d435 if self._tag_pose(tag) is not None}
         front_cam, d435_cam = self.cams[dc.FRONT], self.cams[dc.D435]
-        pose_front = dc.chassis_from_wall(front, front_world, sizes, front_cam.K, front_cam.D, self.base_T_front)
         base_T_d435, mounted = self._d435_in_base()
-        pose_d435 = dc.chassis_from_wall(d435, d435_world, sizes, d435_cam.K, d435_cam.D, base_T_d435)
+        pose_front, pose_d435 = self._poses_from(front, d435, base_T_d435)
+        on_model = self.model_pub is not None and mounted
         transforms = []
         if pose_front is not None:
-            world_T_base = dc.planar(pose_front)
-            transforms.append(self._send_tf("calib", "base_link", world_T_base))
+            transforms.append(self._send_tf("calib", "base_link", dc.planar(pose_front)))
             transforms.append(self._send_tf("base_link", "camera_front", self.base_T_front))
-            transforms.append(self._send_tf("base_link", "d435_optical", base_T_d435))
+            if not on_model:
+                transforms.append(self._send_tf("base_link", "d435_optical", base_T_d435))
+        if on_model:
+            # The calibrated relation itself; robot_state_publisher moves waist_yaw_Link with the joints.
+            transforms.append(self._send_tf(self.chain.tip, "d435_optical", self.mount))
         if pose_d435 is not None:
             transforms.append(self._send_tf("calib", "base_d435", dc.planar(pose_d435)))
         for tag in self.session.nominal:
@@ -613,7 +736,7 @@ class D435CalibNode(Node):
             array.markers.append(cube)
         parts = []
         for name, found, camera, origin in (
-            ("前相机", front, front_cam, pose_front),
+            ("front", front, front_cam, pose_front),
             ("D435", d435, d435_cam, pose_d435),
         ):
             bits = []
@@ -624,11 +747,11 @@ class D435CalibNode(Node):
                 bits.append(f"{tag} {distance:.2f} m")
                 pose = self._tag_pose(tag)
                 base = dc.planar(origin) if origin is not None else None
-                extrinsics = self.base_T_front if name == "前相机" else base_T_d435
+                extrinsics = self.base_T_front if name == "front" else base_T_d435
                 if base is None or pose is None:
                     continue
                 camera_xyz = (base @ extrinsics)[:3, 3]
-                ray = self._marker("rays", (0 if name == "前相机" else 100) + index, Marker.LINE_LIST)
+                ray = self._marker("rays", (0 if name == "front" else 100) + index, Marker.LINE_LIST)
                 ray.scale.x = 0.008
                 shared = tag in front and tag in d435
                 ray.color.r, ray.color.g, ray.color.b = (0.1, 0.9, 0.2) if shared else (1.0, 0.6, 0.1)
@@ -637,40 +760,64 @@ class D435CalibNode(Node):
                     Point(x=float(pose[0, 3]), y=float(pose[1, 3]), z=float(pose[2, 3])),
                 ]
                 array.markers.append(ray)
-            if bits:
-                parts.append(name + " " + ", ".join(bits))
+            parts.append(name + " " + (", ".join(bits) if bits else "no tags"))
+
+        # Accuracy: both cameras place the chassis; with a good calibration they agree.
         limit_mm = float(self.get_parameter("max_planar_mm").value)
         limit_yaw = float(self.get_parameter("max_yaw_deg").value)
-        if pose_front is not None and pose_d435 is not None:
-            planar_mm = math.hypot(pose_d435[0] - pose_front[0], pose_d435[1] - pose_front[1]) * 1000.0
-            yaw = abs(math.degrees(_wrap(pose_d435[2] - pose_front[2])))
-            ok = planar_mm <= limit_mm and yaw <= limit_yaw
-            if mounted:
-                kind = "标定"
-            elif self.mount is not None:
-                kind = "腰关节还没有，先按地图相机"
-            else:
-                kind = "地图名义位姿"
-            summary = f"{kind} {planar_mm:.1f} mm / {yaw:.2f}°（限度 {limit_mm:.0f} mm / {limit_yaw:.1f}°）{'通过' if ok else '超限'}"
-        elif self.mount is None:
-            summary = "还没有 calib/d435_calib.json，只显示二维码和距离"
+        kind = "calibrated" if mounted else ("map camera (no waist joints yet)" if self.mount is not None else "map nominal pose")
+        if kind != self.sample_kind:
+            self.samples.clear()
+            self.sample_kind = kind
+        now = time.monotonic()
+        still = self._still_agreement(base_T_d435)
+        if still is not None and now - self.last_sample >= float(self.get_parameter("stable_seconds").value):
+            self.samples.append(still)
+            self.last_sample = now
+        ok = lambda mm, deg: mm <= limit_mm and deg <= limit_yaw  # noqa: E731
+        if still is not None:
+            live = f"live, still: {still[0]:.1f} mm / {still[1]:.2f} deg -> {'PASS' if ok(*still) else 'OVER LIMIT'}"
+        elif pose_front is not None and pose_d435 is not None:
+            moving = self._disagreement(pose_front, pose_d435)
+            live = (f"moving: {moving[0]:.0f} mm / {moving[1]:.1f} deg (single frames; stop "
+                    f"{float(self.get_parameter('stable_seconds').value):.1f} s to measure)")
         else:
-            summary = "两台相机要同时看见标定码才有准确率"
-        if parts:
-            summary += " | " + " | ".join(parts)
+            live = "both cameras must see the wall tags to compare"
+        if self.samples:
+            mm = sorted(s[0] for s in self.samples)
+            deg = sorted(s[1] for s in self.samples)
+            median = (mm[len(mm) // 2], deg[len(deg) // 2])
+            verdict = "PASS" if ok(mm[-1], deg[-1]) else ("PASS (median)" if ok(*median) else "FAIL")
+            session = (f"{len(mm)} still samples: median {median[0]:.1f} mm / {median[1]:.2f} deg, "
+                       f"max {mm[-1]:.1f} mm / {deg[-1]:.2f} deg -> {verdict} (limit {limit_mm:.0f} mm / {limit_yaw:.1f} deg)")
+            passed = ok(*median)
+        else:
+            session = f"no still samples yet (limit {limit_mm:.0f} mm / {limit_yaw:.1f} deg): stop the chassis facing the wall"
+            passed = still is not None and ok(*still)
+        rpy = dc._rpy(base_T_d435)
+        lines = self._calibration_lines()
+        lines.append(f"base_link -> d435_optical now ({kind}): xyz {_vec(base_T_d435[:3, 3])} m, rpy {_vec(rpy, 2)} deg")
+        waist = self._waist_line()
+        if waist:
+            lines.append(waist)
+        lines += [f"accuracy {live}", f"accuracy {session}", " | ".join(parts)]
+
         text = self._marker("accuracy", 0, Marker.TEXT_VIEW_FACING)
         anchor = pose_front if pose_front is not None else (0.0, 0.0, 0.0)
-        text.pose.position.x, text.pose.position.y, text.pose.position.z = float(anchor[0]), float(anchor[1]), 0.6
-        text.scale.z = 0.08
-        text.color.r, text.color.g, text.color.b = (0.2, 1.0, 0.3) if "通过" in summary else (1.0, 0.4, 0.2)
-        text.text = summary
+        text.pose.position.x, text.pose.position.y, text.pose.position.z = float(anchor[0]), float(anchor[1]), 1.9
+        text.scale.z = 0.06
+        text.color.r, text.color.g, text.color.b = (0.2, 1.0, 0.3) if passed else (1.0, 0.55, 0.2)
+        text.text = "\n".join(lines)
         array.markers.append(text)
         self.view_pub.publish(array)
-        self.accuracy_pub.publish(String(data=summary))
-        now = time.monotonic()
-        if now - self.last_accuracy > 1.0:
+        self.accuracy_pub.publish(String(data=" | ".join(lines)))
+        if not self.header_said:
+            self.header_said = True
+            for line in self._calibration_lines():
+                self._say(line)
+        if now - self.last_accuracy > 2.0:
             self.last_accuracy = now
-            self._say(summary)
+            self._say(f"{live} | {session}")
 
     def _guide(self, pose):
         k = self._next_station(pose)
@@ -723,8 +870,29 @@ class D435CalibNode(Node):
         self.done = True
         if self.mode == "check":
             self._check()
-        else:
-            self.exit_code = 0 if solve_and_save(self.session, self.chain, self.output, self, self._limits()) else 1
+            return
+        before = self.output.stat().st_mtime_ns if self.output is not None and self.output.exists() else None
+        self.exit_code = 0 if solve_and_save(self.session, self.chain, self.output, self, self._limits()) else 1
+        written = self.output is not None and self.output.exists() and self.output.stat().st_mtime_ns != before
+        if self.mode == "calibrate" and bool(self.get_parameter("watch_after").value) and written:
+            self._enter_watch()
+
+    def _enter_watch(self):
+        """Show the result just solved: same view, new mount, fresh accuracy statistics."""
+        self.final_code = self.exit_code
+        self.mode = "watch"
+        self.drive = False
+        self.mount, self.result = dc.load_mount(self.output)
+        self.solved_tags = {int(k): np.array(v, float) for k, v in self.result.get("tags", {}).items()}
+        self.samples.clear()
+        self.sample_kind = None
+        self.header_said = False
+        self.done = False
+        self._say(
+            "now watching the new calibration: stop facing the wall at a few places to collect still "
+            "accuracy samples. Ctrl-C to exit (exit code is the solve's: "
+            f"{'PASS' if self.final_code == 0 else 'FAIL'})."
+        )
 
     def _limits(self):
         return float(self.get_parameter("max_planar_mm").value), float(self.get_parameter("max_yaw_deg").value), int(self.get_parameter("holdout_every").value)
@@ -790,6 +958,25 @@ def solve_and_save(session, chain, output, node=None, limits=(10.0, 0.3, 4)):
     return ok
 
 
+def _spin(node):
+    """Run until done. Ctrl-C in calibrate solves early (and may go on to watch); in watch it exits."""
+    while True:
+        try:
+            while rclpy.ok() and not node.done:
+                rclpy.spin_once(node, timeout_sec=0.05)
+            return node.exit_code
+        except KeyboardInterrupt:
+            node._stop()
+            if node.mode == "calibrate" and len(node.session.captures) >= int(node.get_parameter("min_captures").value):
+                node.get_logger().info("interrupted: solving the captures so far")
+                node.done = False
+                node.finish()
+                if node.mode == "watch":
+                    continue  # watch_after: keep showing the new result until the next Ctrl-C
+                return node.exit_code
+            return node.final_code if node.final_code is not None else 130
+
+
 def main():
     try:  # keep the context alive on Ctrl-C, so the last zero twist still goes out
         from rclpy.signals import SignalHandlerOptions
@@ -812,19 +999,9 @@ def main():
                     float(node.get_parameter("max_yaw_deg").value),
                     int(node.get_parameter("holdout_every").value))) else 1
         else:
-            while rclpy.ok() and not node.done:
-                rclpy.spin_once(node, timeout_sec=0.05)
-            code = node.exit_code
+            code = _spin(node)
     except KeyboardInterrupt:
-        if node.mode != "solve":
-            node._stop()
-        if node.mode == "calibrate" and len(node.session.captures) >= int(node.get_parameter("min_captures").value):
-            node.get_logger().info("interrupted: solving the captures so far")
-            node.done = False
-            node.finish()
-            code = node.exit_code
-        else:
-            code = 130
+        code = 130
     finally:
         if node.cmd_pub is not None and rclpy.ok():
             node._stop()

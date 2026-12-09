@@ -4,14 +4,17 @@
 # never moves; diversity comes from 12 chassis stations, 1.1-1.5 m from the wall.
 # Needs both cameras and tools/w1_joint_bridge.sh (waist joints on /joint_states).
 #
-#   tools/calibrate_d435.sh watch            # move freely; RViz shows tags, views, distance and accuracy
+#   tools/calibrate_d435.sh watch            # move the chassis freely; RViz shows the robot, the calibrated
+#                                            # waist_yaw_Link -> d435_optical, tags, rays and the accuracy
+#                                            # (both cameras' chassis poses compared at every still stop)
 #   tools/calibrate_d435.sh check            # daily, ~30 s: park facing the wall 1.1-1.5 m away, hold still
 #   tools/calibrate_d435.sh calibrate        # ~5-10 min: you drive; the node names each next station
 #   DRIVE=1 tools/calibrate_d435.sh calibrate  # the node drives the chassis itself on /move/ManualMoveCmd
 #                                            # (<= 5 cm/s, stops when it loses the wall tags; e-stop in hand)
 #   tools/calibrate_d435.sh solve            # re-solve the last calibrate session (no robot needed)
 #   tools/calibrate_d435.sh lens             # once: chassis-camera lens calibration with a checkerboard
-#   RVIZ=0 in front of watch or calibrate skips the RViz window.
+#   RVIZ=0 in front of watch or calibrate skips the RViz window; ROBOT_MODEL=false skips the robot model.
+#   Interactive calibrate stays in watch mode after the solve (WATCH_AFTER=0 exits right away).
 #
 # Different baseboard (default 100 mm high, 15 mm thick)? Once, then rebuild:
 #   python3 src/wheel_robot_apriltag/wheel_robot_apriltag/calib_layout.py --baseboard-height H --baseboard-thickness T
@@ -85,13 +88,43 @@ DRIVE_ARGS=()
 if [ "${DRIVE:-0}" = "1" ] && [ "$MODE" = "calibrate" ]; then
     DRIVE_ARGS=(-p drive:=true -p manual_move:=true -p max_speed:=0.05 -p max_turn:=0.12)
 fi
-RVIZ_PID=""
-if [ "$MODE" = "watch" ] || { [ "$MODE" = "calibrate" ] && [ "${RVIZ:-1}" = "1" ]; }; then
-    RVIZ_CFG="$ROOT/src/wheel_robot_apriltag/config/calib_watch.rviz"
-    echo "RViz fixed frame: calib. Tags, camera cones and distances are on /calib/view."
-    echo "Accuracy text is also on /calib/accuracy. RVIZ=0 skips this window."
-    ros2 run rviz2 rviz2 -d "$RVIZ_CFG" &
-    RVIZ_PID=$!
+VIEW_PID=""
+VIEW_ARGS=()
+if [ "${RVIZ:-1}" = "1" ] && { [ "$MODE" = "watch" ] || [ "$MODE" = "calibrate" ]; }; then
+    # calib -> base_link here would give base_link a second parent next to the localizer's
+    # world -> odom -> base_link, and a second robot model would fight over the arm links.
+    if pgrep -f "[a]priltag_tile_localize" >/dev/null || pgrep -f "[t]ile_view_robot_state_publisher" >/dev/null; then
+        echo "WARNING: tile_nav_real / tile_view_real is running: stop it, or the TF tree has two" >&2
+        echo "         base_link parents and the RViz view jumps between them." >&2
+    fi
+    # Robot model, as in tools/tile_view_real.sh: ROBOT_MODEL=auto|false, URDF_PATH=... picks another.
+    URDF="${URDF_PATH:-}"
+    if [ -z "$URDF" ] && [ "${ROBOT_MODEL:-auto}" != "false" ]; then
+        PREFIX="$(ros2 pkg prefix robot_description 2>/dev/null || true)"
+        if [ -n "$PREFIX" ] && [ -f "$PREFIX/share/robot_description/urdf/wheel_robot/wheel_robot.urdf" ]; then
+            URDF="$PREFIX/share/robot_description/urdf/wheel_robot/wheel_robot.urdf"
+        elif [ -f "$ROOT/src/robot_description/urdf/wheel_robot/wheel_robot.urdf" ]; then
+            URDF="$ROOT/src/robot_description/urdf/wheel_robot/wheel_robot.urdf"
+            echo "NOTE: robot_description is not built: frames only, meshes will not load (colcon build it)." >&2
+        fi
+    fi
+    LAUNCH_ARGS=(rviz_config:="$ROOT/src/wheel_robot_apriltag/config/calib_watch.rviz")
+    if [ -n "$URDF" ]; then
+        LAUNCH_ARGS+=(urdf_path:="$URDF")
+        VIEW_ARGS+=(-p urdf_path:="$URDF")
+        echo "Robot model: $URDF (waist from $JOINTS; d435_optical drawn on waist_yaw_Link with the calibrated mount)."
+    fi
+    echo "RViz fixed frame: calib. The text above the robot is the calibration, the live base_link -> d435_optical"
+    echo "and the accuracy (also on /calib/accuracy). Stop the chassis ~3 s to take an accuracy sample. RVIZ=0 skips."
+    ros2 launch "$ROOT/src/wheel_robot_apriltag/launch/calib_view.launch.py" "${LAUNCH_ARGS[@]}" >/dev/null 2>&1 &
+    VIEW_PID=$!
+fi
+# After calibrate solves, stay in watch mode to show the new result (interactive runs; WATCH_AFTER=0 exits).
+WATCH_AFTER_DEFAULT=0
+[ "$MODE" = "calibrate" ] && [ "${RVIZ:-1}" = "1" ] && [ -t 0 ] && WATCH_AFTER_DEFAULT=1
+if [ "${WATCH_AFTER:-$WATCH_AFTER_DEFAULT}" = "1" ] && [ "$MODE" = "calibrate" ]; then
+    VIEW_ARGS+=(-p watch_after:=true)
+    echo "After the solve the view stays up with the new calibration; Ctrl-C to finish."
 fi
 set +e
 ros2 run wheel_robot_apriltag apriltag_d435_calib --ros-args \
@@ -104,10 +137,11 @@ ros2 run wheel_robot_apriltag apriltag_d435_calib --ros-args \
     -p d435_image:="$D435_IMAGE" \
     -p d435_info:="$D435_INFO" \
     -p joint_states_topic:="$JOINTS" \
-    "${RATE[@]}" "${DRIVE_ARGS[@]}" "${LENS[@]}" "$@"
+    "${RATE[@]}" "${DRIVE_ARGS[@]}" "${LENS[@]}" "${VIEW_ARGS[@]}" "$@"
 STATUS=$?
 set -e
-if [ -n "$RVIZ_PID" ]; then
-    kill "$RVIZ_PID" 2>/dev/null || true
+if [ -n "$VIEW_PID" ]; then
+    kill "$VIEW_PID" 2>/dev/null || true
+    wait "$VIEW_PID" 2>/dev/null || true
 fi
 exit "$STATUS"

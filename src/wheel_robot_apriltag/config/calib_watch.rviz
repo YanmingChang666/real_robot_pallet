@@ -5,13 +5,50 @@ Panels:
     Name: Views
 Visualization Manager:
   Displays:
+    - Alpha: 0.6
+      Class: rviz_default_plugins/RobotModel
+      Collision Enabled: false
+      Description File: ""
+      Description Source: Topic
+      Description Topic:
+        Depth: 5
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /robot_description
+      Enabled: true
+      Name: Robot (live waist joints)
+      TF Prefix: ""
+      Update Interval: 0
+      Value: true
+      Visual Enabled: true
     - Class: rviz_default_plugins/TF
       Enabled: true
       Frame Timeout: 15
       Frames:
-        All Enabled: true
+        All Enabled: false
+        calib:
+          Value: true
+        base_link:
+          Value: true
+        base_d435:
+          Value: true
+        camera_front:
+          Value: true
+        waist_yaw_Link:
+          Value: true
+        d435_optical:
+          Value: true
+        tag_400:
+          Value: true
+        tag_401:
+          Value: true
+        tag_410:
+          Value: true
+        tag_411:
+          Value: true
       Marker Scale: 0.4
-      Name: TF (calib, cameras, tags)
+      Name: TF (calibration chain)
       Show Arrows: true
       Show Axes: true
       Show Names: true
