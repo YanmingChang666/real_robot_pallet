@@ -69,22 +69,29 @@ The map must match the sheets on the floor; `tools/use_tag_map.sh v1` switches b
 
 ## Head D435 calibration
 
-The D435 rides on the waist (`waist_yaw_Link`), so its pose on `base_link` changes with lift / pitch / yaw.
-The calibration finds its fixed mount on `waist_yaw_Link`, using the chassis camera (whose pose on the
-chassis is known) as the reference. Localization then places the D435 from the torso joints for every image.
+The D435 rides on the waist (`waist_yaw_Link`). The calibration finds its fixed mount on `waist_yaw_Link`,
+using the chassis camera (whose pose on the chassis is known) as the reference. The waist is **not** moved:
+only the chassis drives (forward/back, sideways, turning) between 12 stations in front of a wall. The result
+is exact at the waist pose used (also saved as `base_T_d435`); other waist poses rely on the URDF torso chain.
 
 **One-off setup**
-1. Print `docs/calib_tags_A4.pdf` at 100 % (check the 100 mm bar). Page 1 shows where the sheets go:
-   wall sheets 400–403 standing on the floor against a wall, floor sheets 410–415 in front of them.
-   Pick a corner where they can stay; they must not move between calibrations.
-2. Chassis camera lens (the Linkhou driver has no `camera_info`): `tools/calibrate_d435.sh lens` with a
+1. Baseboard: the layout assumes 100 mm high, 15 mm thick. Different? Run
+   `python3 src/wheel_robot_apriltag/wheel_robot_apriltag/calib_layout.py --baseboard-height H --baseboard-thickness T`,
+   `tools/build.sh`, and print matching sheets from the sim repo (`tools/make_calib_sheets.py`).
+2. Print `docs/calib_tags_A4.pdf` at 100 % (check the 100 mm bar): 2 wall + 2 floor sheets, nothing to measure.
+   Wall sheets 400 / 401: flat on the wall, bottom edge resting on the baseboard, centres 500 mm apart.
+   Floor sheets 410 / 411: arrow edge butted against the baseboard, straight below the wall sheets.
+   They must not move between calibrations.
+3. Chassis camera lens (the Linkhou driver has no `camera_info`): `tools/calibrate_d435.sh lens` with a
    printed checkerboard (`BOARD_SIZE=8x6 BOARD_SQUARE=0.025` by default) → `calib/front_cam.yaml`.
-3. `tools/calibrate_d435.sh calibrate` with both cameras and `tools/w1_joint_bridge.sh` running. Drive the chassis
-   between stops facing the wall, 0.9–1.5 m away, sideways ±0.2 m, turned up to ±15°; stop ~2 s at each.
-   Captures are automatic and the node prints what is still missing. Move the waist by hand between some stops.
-   It solves at 24 captures (Ctrl-C solves early) and writes `calib/d435_calib.json`.
+4. `tools/calibrate_d435.sh calibrate` with both cameras and `tools/w1_joint_bridge.sh` running. Put the robot
+   facing the wall, base_link ~1.2 m away. The node prints how far to move / turn to the next station; stop
+   there, capture is automatic. Or `DRIVE=1 tools/calibrate_d435.sh calibrate`: the node drives itself on
+   `/move/ManualMoveCmd` (manual mode, parking off; ≤ 5 cm/s), closed loop on the wall tags, and stops when it
+   loses them. Keep the e-stop in hand the first time. It solves after the 12 stations (Ctrl-C solves early)
+   and writes `calib/d435_calib.json` (held-out check: both cameras within 10 mm / 0.3°).
 
-**Every day** – `tools/start_tile_nav.sh`: park facing the wall 0.9–1.4 m away first. It runs
+**Every day** – `tools/start_tile_nav.sh`: park facing the wall 1.1–1.5 m away first. It runs
 `tools/calibrate_d435.sh check` (~30 s: both cameras must place the chassis within 10 mm / 0.3°), then starts
 `tile_nav_real.sh` with the calibration. If the check fails it offers to recalibrate.
 `SKIP_D435_CHECK=1 tools/start_tile_nav.sh` skips the check.
@@ -99,7 +106,7 @@ Look at the pallet with the torso still before each place.
 
 | File | Content |
 |------|---------|
-| `calib/d435_calib.json` | mount `waist_yaw_Link → d435_optical`, held-out agreement, joint ranges covered, tag poses |
+| `calib/d435_calib.json` | mount `waist_yaw_Link → d435_optical`, `base_T_d435` at the calibrated waist pose, held-out agreement, chassis tilt on the floor, tag poses |
 | `calib/front_cam.yaml` | chassis camera lens |
 | `calib/captures/` | raw captures (`tools/calibrate_d435.sh solve` re-solves the last session) |
 | `calib/history/` | previous calibrations |

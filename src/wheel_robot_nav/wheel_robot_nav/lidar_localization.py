@@ -116,8 +116,9 @@ class Occupancy:
         self.fill(-3.5, -1.5, 3.5, 5.0, 0)
         # Pallet deck after the +0.70 m Y shift.
         self.fill(-0.5985, 1.3214, 0.6015, 2.3214, 100)
-        # Pickup stand, 0.50 m by 0.36 m, centered on the box at (0.50, 0.18).
-        self.fill(0.25, 0.00, 0.75, 0.36, 100)
+        # Pickup stand: two EU6423 containers, 397 mm (x) by 597 mm (y), at
+        # pattern.STAND_XY = (0.80, 0.2214).
+        self.fill(0.6015, -0.0771, 0.9985, 0.5199, 100)
 
 
 class LidarLocalization(Node):

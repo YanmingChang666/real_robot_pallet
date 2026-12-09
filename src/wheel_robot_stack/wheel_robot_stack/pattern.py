@@ -63,11 +63,26 @@ PALLET_ORIGIN = (-0.5985, 0.6214 + PALLET_Y_SHIFT)
 RISER_HEIGHT = 0.08
 # Top of whatever the boxes rest on: pallet deck plus riser.
 PALLET_TOP_Z = PALLET_THICKNESS + RISER_HEIGHT
-# Pickup stand stays at the original bench height.
-STAND_TOP_Z = 0.35
-STAND_XY = (0.55, 0.18)
-PICKUP_XY = (0.50, 0.18)
-STAND_SIZE = (0.50, 0.36, 0.30)
+# Pickup stand: two EU6423 containers (597 x 397 x 230 mm, assets/BOX/EU6423_uv.usda)
+# stacked upside down, long side across the robot's approach (along Y). The carton
+# sits centred on top. Floor rule, from the pallet centre (the middle grout
+# crossing of the tile cell): the containers are centred on the grout line
+# 1.600 m toward -Y, and their robot-side (-X) face is 600 mm past the grout line
+# through the pallet centre (200 mm short of the next one). A tape from two grout
+# lines places them. 600 mm, not less: closer, the 597 mm side leaves the chassis
+# no room to turn in place at near-edge park 6; this gives every park >= 2.2 cm.
+STAND_CONTAINER = (0.397, 0.597, 0.230)  # x (toward the robot), y (across), height
+STAND_CONTAINERS = 2
+STAND_SIZE = (STAND_CONTAINER[0], STAND_CONTAINER[1], STAND_CONTAINERS * STAND_CONTAINER[2])
+STAND_TOP_Z = STAND_SIZE[2]
+STAND_FACE_FROM_PALLET_CENTER = 0.600  # robot-side face, along +X
+STAND_CENTER_FROM_PALLET_CENTER = -1.600  # along Y
+_PALLET_CENTER = (PALLET_ORIGIN[0] + PALLET_FOOTPRINT[0] / 2.0, PALLET_ORIGIN[1] + PALLET_FOOTPRINT[1] / 2.0)
+STAND_XY = (
+    _PALLET_CENTER[0] + STAND_FACE_FROM_PALLET_CENTER + STAND_SIZE[0] / 2.0,
+    _PALLET_CENTER[1] + STAND_CENTER_FROM_PALLET_CENTER,
+)
+PICKUP_XY = STAND_XY  # carton centred on the containers
 # Left-arm shoulder at lift 0 and waist yaw 0, from the wheel-robot URDF.
 SHOULDER_XY = (0.13755, 0.1212)
 # Waist yaw axis in the base frame (lift 0, pitch 0), and each shoulder's

@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
-# Head-D435 mount calibration against the chassis camera, using the wall + floor
-# calibration tags (IDs 400-403 on the wall, 410-415 on the floor; sheets in
-# docs/calib_tags_A4.pdf). Needs both cameras and tools/w1_joint_bridge.sh
-# (torso joint states on /joint_states). The node does not move the waist.
+# Head-D435 mount calibration against the chassis camera: 2 wall tags (400, 401) resting on the
+# baseboard + 2 floor tags (410, 411) butted against it (sheets: docs/calib_tags_A4.pdf). The waist
+# never moves; diversity comes from 12 chassis stations, 1.1-1.5 m from the wall.
+# Needs both cameras and tools/w1_joint_bridge.sh (waist joints on /joint_states).
 #
-#   tools/calibrate_d435.sh check       # daily, ~30 s: park facing the wall 0.9-1.4 m away, hold still
-#   tools/calibrate_d435.sh calibrate   # ~15 min: drive between stops; captures are automatic
-#   tools/calibrate_d435.sh solve       # re-solve the last calibrate session (no robot needed)
-#   tools/calibrate_d435.sh lens        # once: chassis-camera lens calibration with a checkerboard
+#   tools/calibrate_d435.sh check            # daily, ~30 s: park facing the wall 1.1-1.5 m away, hold still
+#   tools/calibrate_d435.sh calibrate        # ~5-10 min: you drive; the node names each next station
+#   DRIVE=1 tools/calibrate_d435.sh calibrate  # the node drives the chassis itself on /move/ManualMoveCmd
+#                                            # (<= 5 cm/s, stops when it loses the wall tags; e-stop in hand)
+#   tools/calibrate_d435.sh solve            # re-solve the last calibrate session (no robot needed)
+#   tools/calibrate_d435.sh lens             # once: chassis-camera lens calibration with a checkerboard
 #
-# Extra ROS arguments pass through. Move the waist by hand between stops when
-# you want those poses in the captures.
+# Different baseboard (default 100 mm high, 15 mm thick)? Once, then rebuild:
+#   python3 src/wheel_robot_apriltag/wheel_robot_apriltag/calib_layout.py --baseboard-height H --baseboard-thickness T
+# and print matching sheets from the sim repo (tools/make_calib_sheets.py).
+#
+# Extra ROS arguments pass through (-p name:=value).
 #
 # Results in calib/: d435_calib.json (used by tile_nav_real.sh / tile_view_real.sh),
 # front_cam.yaml (lens), captures/ (raw data), history/ (previous calibrations).
@@ -69,6 +74,13 @@ case "$MODE" in
     *)
         echo "usage: tools/calibrate_d435.sh [check|calibrate|solve|lens] [ROS args]" >&2; exit 2 ;;
 esac
+# Detection runs single-threaded here (~1/3 s per 1280x720 frame, see tag_fusion.Detector), so each
+# camera gets ~1.5 processed frames/s: a longer still window, a slower lost-tags stop, slow driving.
+RATE=(-p stable_seconds:=2.5 -p lost_seconds:=1.5)
+DRIVE_ARGS=()
+if [ "${DRIVE:-0}" = "1" ] && [ "$MODE" = "calibrate" ]; then
+    DRIVE_ARGS=(-p drive:=true -p manual_move:=true -p max_speed:=0.05 -p max_turn:=0.12)
+fi
 exec ros2 run wheel_robot_apriltag apriltag_d435_calib --ros-args \
     -p mode:="$MODE" \
     -p map_path:="$MAP" \
@@ -79,4 +91,4 @@ exec ros2 run wheel_robot_apriltag apriltag_d435_calib --ros-args \
     -p d435_image:="$D435_IMAGE" \
     -p d435_info:="$D435_INFO" \
     -p joint_states_topic:="$JOINTS" \
-    "${LENS[@]}" "$@"
+    "${RATE[@]}" "${DRIVE_ARGS[@]}" "${LENS[@]}" "$@"

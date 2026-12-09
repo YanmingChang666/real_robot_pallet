@@ -138,7 +138,7 @@
         -1.303
       ],
       "corner": "SE",
-      "change": "moved",
+      "change": "kept",
       "moved_from": "B1 NW"
     },
     {
@@ -166,7 +166,7 @@
         -2.103
       ],
       "corner": "SE",
-      "change": "moved",
+      "change": "kept",
       "moved_from": "C1 NW"
     },
     {
@@ -194,7 +194,7 @@
         -2.103
       ],
       "corner": "SE",
-      "change": "moved",
+      "change": "kept",
       "moved_from": "D1 NW"
     },
     {
@@ -276,7 +276,7 @@
         -0.8
       ],
       "corner": "NE",
-      "change": "moved",
+      "change": "kept",
       "moved_from": "B2 NW"
     },
     {
@@ -304,7 +304,7 @@
         -0.0
       ],
       "corner": "NE",
-      "change": "moved",
+      "change": "kept",
       "moved_from": "C2 NW"
     },
     {
@@ -313,7 +313,7 @@
       "size": 0.16,
       "center": [
         0.905,
-        -1.722,
+        -0.922,
         0.0
       ],
       "right": [
@@ -326,14 +326,14 @@
         1.0,
         0.0
       ],
-      "tile": "E1",
+      "tile": "E2",
       "sheet_corner": [
         0.8,
-        -1.6
+        -0.8
       ],
       "corner": "NW",
       "change": "moved",
-      "moved_from": "D2 NW"
+      "moved_from": "E1 NW"
     },
     {
       "id": 109,
@@ -360,7 +360,7 @@
         -2.103
       ],
       "corner": "SW",
-      "change": "moved",
+      "change": "kept",
       "moved_from": "E2 NW"
     },
     {
@@ -442,7 +442,7 @@
         0.8
       ],
       "corner": "NE",
-      "change": "moved",
+      "change": "kept",
       "moved_from": "B3 NW"
     },
     {
@@ -470,7 +470,7 @@
         -0.0
       ],
       "corner": "NE",
-      "change": "moved",
+      "change": "kept",
       "moved_from": "E3 NW"
     },
     {
@@ -552,7 +552,7 @@
         1.897
       ],
       "corner": "SE",
-      "change": "moved",
+      "change": "kept",
       "moved_from": "B4 NW"
     },
     {
@@ -580,7 +580,7 @@
         1.897
       ],
       "corner": "SW",
-      "change": "moved",
+      "change": "kept",
       "moved_from": "E4 NW"
     },
     {
@@ -662,7 +662,7 @@
         1.897
       ],
       "corner": "SW",
-      "change": "moved",
+      "change": "kept",
       "moved_from": "B5 NW"
     },
     {
@@ -690,7 +690,7 @@
         1.6
       ],
       "corner": "NE",
-      "change": "moved",
+      "change": "kept",
       "moved_from": "C5 NW"
     },
     {
@@ -718,7 +718,7 @@
         0.8
       ],
       "corner": "NE",
-      "change": "moved",
+      "change": "kept",
       "moved_from": "D5 NW"
     },
     {
@@ -746,7 +746,7 @@
         -0.503
       ],
       "corner": "SE",
-      "change": "moved",
+      "change": "kept",
       "moved_from": "E5 NW"
     },
     {
@@ -963,7 +963,7 @@
         -2.103
       ],
       "corner": "SW",
-      "change": "spare"
+      "change": "kept"
     },
     {
       "id": 132,
@@ -990,7 +990,7 @@
         -2.103
       ],
       "corner": "SE",
-      "change": "spare"
+      "change": "kept"
     },
     {
       "id": 133,
@@ -1017,7 +1017,7 @@
         -1.303
       ],
       "corner": "SE",
-      "change": "spare"
+      "change": "kept"
     },
     {
       "id": 300,
@@ -1288,17 +1288,17 @@
       1.14
     ],
     "stand_xy": [
-      0.5485,
-      -1.6414
+      0.7985,
+      -1.6
     ],
     "stand_size": [
-      0.5,
-      0.36,
-      0.3
+      0.397,
+      0.597,
+      0.46
     ],
     "pickup": [
-      -0.2475,
-      -1.6414,
+      0.054,
+      -1.6,
       0.0
     ],
     "chassis_half": [
@@ -1313,8 +1313,8 @@
     "stops": [
       {
         "name": "pickup",
-        "x": -0.2475,
-        "y": -1.6414,
+        "x": 0.054,
+        "y": -1.6,
         "yaw": 0.0
       },
       {
@@ -1356,7 +1356,7 @@
       {
         "name": "park_near_7",
         "x": 0.16,
-        "y": -1.0275,
+        "y": -1.0325,
         "yaw": 1.570796
       },
       {
@@ -1411,7 +1411,7 @@
   "spares": [],
   "layout": {
     "version": "v2",
-    "derived_from": "wheel_robot_floor_tags_1x1.json",
+    "derived_from": "previous v2 (wheel_robot_floor_tags_1x1_v2.json); for the EU6423 container stand only sheet 108 moved, E1 NW -> E2 NW",
     "rule": "A4 portrait, arrow toward +Y, pushed into the tile corner named by 'corner'",
     "designed_for": "wheels off paper on every stop-to-stop trip; D435 tag view along those trips",
     "trips": "all",

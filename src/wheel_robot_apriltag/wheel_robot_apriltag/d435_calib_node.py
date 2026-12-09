@@ -1,18 +1,27 @@
-"""Capture, solve and check the head-D435 mount calibration (see d435_calib.py).
+"""Capture, solve and check the head-D435 mount calibration (see d435_calib.py, calib_layout.py).
+
+The waist does not move: diversity comes from chassis stations only (forward /
+back, sideways, turning), facing a wall with 2 wall tags resting on the
+baseboard and 2 floor tags butted against it.
 
 Modes (parameter ``mode``)
-* ``check``     (daily, ~30 s): park facing the calibration wall, 0.9-1.4 m away.
-  Two still captures; both cameras must put the chassis in the same place
-  with the stored calibration. Exit code 0 = PASS, 1 = FAIL.
-* ``calibrate`` (when check fails or the camera was touched, ~15 min): drive
-  the chassis between stops; every time robot and images are still at a new
-  stop it captures, prints what is still missing, and solves at
-  ``target_captures``. Ctrl-C solves early (at least ``min_captures``).
+* ``check``     (daily, ~30 s): park at any station (base_link 1.1-1.5 m from the
+  wall, facing it). Two still captures; both cameras must put the chassis in the
+  same place with the stored calibration. Exit code 0 = PASS, 1 = FAIL.
+* ``calibrate`` (when check fails or the camera was touched, ~5 min): visit the
+  stations of calib_targets.json. Manual (default): the node prints how far to
+  move/turn to the next station; drive there and stop, capture is automatic once
+  the images are still. ``drive:=true``: the node drives the chassis itself on
+  ``cmd_topic`` (Twist; Isaac swerve_controller) or, with ``manual_move:=true``, on
+  the Linkhou ``/move/ManualMoveCmd`` (TwistStamped, after manual mode + parking off) (slow; closed loop on the chassis camera's wall tags; stops when
+  the tags are lost). It solves after ``target_captures`` (default: every station).
+  Ctrl-C solves early (at least ``min_captures``).
 * ``solve``: re-solve the saved captures file without the robot.
 
-Nothing here commands the chassis or the waist. Torso joint feedback comes
-from ``/joint_states`` (``tools/w1_joint_bridge.sh``). Move the waist by hand
-between stops when you want those poses in the calibration.
+The waist is never commanded. Its joint values are read from ``joint_states_topic``
+(or ``fixed_joints``, e.g. ``"0.0,0.0,0.0"`` = lift m, pitch rad, yaw rad) and
+stored with each capture; the result holds the mount on waist_yaw_Link and
+``base_T_d435`` at that waist pose.
 """
 
 import collections
@@ -26,13 +35,15 @@ from pathlib import Path
 import numpy as np
 import rclpy
 import yaml
+from geometry_msgs.msg import Twist, TwistStamped
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image, JointState
 
+from wheel_robot_apriltag import calib_layout
 from wheel_robot_apriltag import d435_calib as dc
 from wheel_robot_apriltag.localize import _gray
-from wheel_robot_apriltag.tag_fusion import Detector, camera_in_base, default_intrinsics, solve_tag
+from wheel_robot_apriltag.tag_fusion import Detector, camera_in_base, default_intrinsics
 from wheel_robot_apriltag.urdf_chain import CONFIG_DIR, Chain
 
 TARGETS = CONFIG_DIR / "calib_targets.json"
@@ -50,6 +61,26 @@ def load_camera_yaml(path):
 def _topic(raw):
     text = str(raw).strip()
     return "" if text.lower() in ("", "none", "null", "off", "-") else text
+
+
+def _wrap(a):
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def describe_move(pose, goal):
+    """Operator hint: how to get from ``pose`` to ``goal`` in the chassis' own terms."""
+    ex, ey = goal[0] - pose[0], goal[1] - pose[1]
+    c, s = math.cos(pose[2]), math.sin(pose[2])
+    fwd, lat = c * ex + s * ey, -s * ex + c * ey
+    turn = math.degrees(_wrap(goal[2] - pose[2]))
+    parts = []
+    if abs(fwd) >= 0.02:
+        parts.append(f"{'forward' if fwd > 0 else 'back'} {abs(fwd) * 100:.0f} cm")
+    if abs(lat) >= 0.02:
+        parts.append(f"{'left' if lat > 0 else 'right'} {abs(lat) * 100:.0f} cm")
+    if abs(turn) >= 1.5:
+        parts.append(f"turn {'left' if turn > 0 else 'right'} {abs(turn):.0f} deg")
+    return ", ".join(parts) or "hold still here"
 
 
 class CameraSource:
@@ -96,28 +127,48 @@ class D435CalibNode(Node):
         p("d435_info", "/driver/camera/d435/camera_info")
         p("d435_camera_yaml", "")
         p("joint_states_topic", "/joint_states")
-        p("assume_zero_joints", False)
+        p("fixed_joints", "")  # "lift,pitch,yaw": use these, ignore joint states
+        p("assume_zero_joints", False)  # same as fixed_joints "0,0,0"
         p("flip_vertical", False)
-        p("target_captures", 24)
-        p("min_captures", 10)
+        p("target_captures", 0)  # 0 = one per station
+        p("min_captures", 8)
         p("check_captures", 2)
         p("stable_seconds", 1.0)
         p("stable_px", 0.5)
-        p("min_move", 0.08)
-        p("min_turn_deg", 6.0)
-        p("min_joint_change", 0.03)
+        p("min_move", 0.06)
+        p("min_turn_deg", 3.0)
+        p("station_tol", 0.06)  # m: a capture this close to a station counts for it
+        p("station_tol_deg", 3.0)
+        p("drive", False)
+        p("cmd_topic", "/cmd_vel")
+        p("manual_move", False)  # Linkhou: TwistStamped on /move/ManualMoveCmd
+        p("max_speed", 0.10)
+        p("max_turn", 0.25)
+        p("pos_tol", 0.03)
+        p("yaw_tol_deg", 1.5)
+        p("lost_seconds", 0.5)
         p("max_planar_mm", 10.0)
         p("max_yaw_deg", 0.3)
-        p("holdout_every", 5)
+        p("holdout_every", 4)
         g = lambda name: self.get_parameter(name).value  # noqa: E731
         self.mode = str(g("mode"))
         self.targets = json.loads(Path(str(g("targets_path"))).read_text())
-        self.ids = set(self.targets["wall_ids"]) | set(self.targets["floor_ids"])
+        self.wall_ids = set(self.targets["wall_ids"])
+        self.floor_ids = set(self.targets["floor_ids"])
+        self.ids = self.wall_ids | self.floor_ids
+        self.stations = [calib_layout.station_pose(s) for s in self.targets.get("stations", [])]
         self.chain = Chain(str(g("chain_urdf")) or None)
         self.output = Path(str(g("output"))) if str(g("output")) else None
         self.captures_file = Path(str(g("captures_file"))) if str(g("captures_file")) else None
+        self.fixed_joints = None
+        text = str(g("fixed_joints")).strip()
+        if text:
+            self.fixed_joints = dict(zip(self.chain.names, (float(v) for v in text.split(","))))
+        elif bool(g("assume_zero_joints")):
+            self.fixed_joints = {n: 0.0 for n in self.chain.names}
         self.done = False
         self.exit_code = 0
+        self.cmd_pub = None
         if self.mode == "solve":
             return
         map_path = str(g("map_path"))
@@ -133,16 +184,15 @@ class D435CalibNode(Node):
         self.frames = {dc.FRONT: collections.deque(), dc.D435: collections.deque()}
         self.joint_history = collections.deque()
         self.joints = None
-        self.session = dc.Session(
-            cameras={},
-            base_T_front=self.base_T_front,
-            tag_sizes={t["id"]: t["size"] for t in self.targets["tags"]},
-            wall_ids=self.targets["wall_ids"],
-            chain_urdf=str(self.chain.path),
-        )
-        self.signatures = []  # (front wall-tag poses by id, joints, chassis-only?)
+        self.session = dc.Session.from_targets(self.targets, {}, self.base_T_front, str(self.chain.path))
+        self.capture_poses = []  # live chassis pose of each capture
+        self.first_joints = None
         self.last_report = 0.0
         self.result = None
+        self.drive = bool(g("drive")) and self.mode == "calibrate"
+        self.phase = "slide"
+        self.goal_index = None
+        self.settle_since = None
         if self.mode == "check":
             if self.output is None or not self.output.exists():
                 self.get_logger().error(f"no calibration at {self.output}: run calibrate first")
@@ -158,20 +208,32 @@ class D435CalibNode(Node):
             info_topic = _topic(g(info_param))
             if info_topic:
                 self.create_subscription(CameraInfo, info_topic, self.cams[name].on_info, sensor)
-        self.create_subscription(JointState, str(g("joint_states_topic")), self._on_joints, 20)
-        self.create_timer(0.2, self._tick)
+        if self.fixed_joints is None:
+            self.create_subscription(JointState, str(g("joint_states_topic")), self._on_joints, 20)
+        self.manual_move = bool(g("manual_move"))
+        if self.drive and self.manual_move:
+            self.cmd_pub = self.create_publisher(TwistStamped, "/move/ManualMoveCmd", 10)
+            self._prepare_manual_move()
+        elif self.drive:
+            self.cmd_pub = self.create_publisher(Twist, str(g("cmd_topic")), 10)
+        self.create_timer(0.1, self._tick)
+        bb = self.targets.get("baseboard", {})
         self._say(
-            f"mode {self.mode}: tags {sorted(self.ids)}; torso joints {self.chain.names} from "
-            f"{g('joint_states_topic')}; result {self.output}"
+            f"mode {self.mode}: wall tags {sorted(self.wall_ids)}, floor tags {sorted(self.floor_ids)} "
+            f"(baseboard {bb.get('height', 0) * 1000:.0f} x {bb.get('thickness', 0) * 1000:.0f} mm); waist joints "
+            + (f"fixed {self.fixed_joints}" if self.fixed_joints else f"from {g('joint_states_topic')}")
+            + f"; result {self.output}"
         )
         if self.mode == "calibrate":
             self._say(
-                "Drive the chassis between stops facing the calibration wall, 0.9-1.5 m away, sideways +/-0.2 m, "
-                "turned up to +/-15 deg. Stop for ~2 s at each; capture is automatic. "
-                "Also change the waist pose between some stops (lift/pitch/yaw) so the mount separates from the joints."
+                f"{len(self.stations)} stations, base_link "
+                f"{self.targets.get('distance_range', [1.1, 1.5])[0]:.2f}-{self.targets.get('distance_range', [1.1, 1.5])[1]:.2f} m "
+                "from the wall facing it. The waist stays where it is. "
+                + (f"Driving the chassis on {'/move/ManualMoveCmd' if self.manual_move else g('cmd_topic')} at <= {g('max_speed')} m/s: keep a hand on the e-stop."
+                   if self.drive else "Drive to each station and stop ~2 s; capture is automatic.")
             )
         else:
-            self._say("Park facing the calibration wall 0.9-1.4 m away and hold still.")
+            self._say("Park facing the calibration wall, base_link 1.1-1.5 m from it, and hold still.")
 
     # -- inputs ------------------------------------------------------------------
 
@@ -229,8 +291,8 @@ class D435CalibNode(Node):
         return view
 
     def _joints_still(self):
-        if self.joints is None:
-            return bool(self.get_parameter("assume_zero_joints").value)
+        if self.fixed_joints is not None:
+            return True
         span = float(self.get_parameter("stable_seconds").value)
         now = time.monotonic()
         recent = [j for t, j in self.joint_history if now - t <= span]
@@ -239,40 +301,176 @@ class D435CalibNode(Node):
         return all(max(j.get(n, 0.0) for j in recent) - min(j.get(n, 0.0) for j in recent) < 0.003 for n in self.chain.names)
 
     def _current_joints(self):
-        if self.joints is None:
-            return {n: 0.0 for n in self.chain.names}
+        if self.fixed_joints is not None:
+            return dict(self.fixed_joints)
         return {n: float(self.joints.get(n, 0.0)) for n in self.chain.names}
+
+    def _live_pose(self):
+        """Chassis (x, y, yaw) in the calibration frame from the newest front frame, and its age."""
+        buffer = self.frames[dc.FRONT]
+        if not buffer:
+            return None, math.inf
+        stamp, found = buffer[-1]
+        wall = {t: c for t, c in found.items() if t in self.wall_ids}
+        cam = self.cams[dc.FRONT]
+        if not wall or cam.K is None:
+            return None, math.inf
+        pose = dc.chassis_from_wall(wall, self.session.nominal, self.session.tag_sizes, cam.K, cam.D, self.base_T_front)
+        return pose, time.monotonic() - stamp
+
+    def _visited(self):
+        tol = float(self.get_parameter("station_tol").value)
+        tol_yaw = math.radians(float(self.get_parameter("station_tol_deg").value))
+        hit = set()
+        for k, s in enumerate(self.stations):
+            for p in self.capture_poses:
+                if math.hypot(p[0] - s[0], p[1] - s[1]) <= tol and abs(_wrap(p[2] - s[2])) <= tol_yaw:
+                    hit.add(k)
+        return hit
+
+    def _next_station(self, pose):
+        """Nearest station not visited yet (nearest keeps trips short)."""
+        left = [k for k in range(len(self.stations)) if k not in self._visited()]
+        if not left:
+            return None
+        return min(left, key=lambda k: math.hypot(self.stations[k][0] - pose[0], self.stations[k][1] - pose[1])
+                   + 0.3 * abs(_wrap(self.stations[k][2] - pose[2])))
+
+    def _need(self):
+        if self.mode == "check":
+            return int(self.get_parameter("check_captures").value)
+        need = int(self.get_parameter("target_captures").value)
+        return need if need > 0 else max(len(self.stations), int(self.get_parameter("min_captures").value))
 
     def _tick(self):
         if self.done:
             return
-        if self.joints is None and not bool(self.get_parameter("assume_zero_joints").value):
-            self._nag(f"waiting for torso joint states on {self.get_parameter('joint_states_topic').value} "
-                      "(tools/w1_joint_bridge.sh running?)")
+        if self.fixed_joints is None and self.joints is None:
+            self._stop()
+            self._nag(f"waiting for waist joint states on {self.get_parameter('joint_states_topic').value} "
+                      "(tools/w1_joint_bridge.sh running? or set fixed_joints:='lift,pitch,yaw')")
             return
         if any(c.K is None for c in self.cams.values()):
+            self._stop()
             self._nag("waiting for images from both cameras")
             return
+        pose, age = self._live_pose()
+        if self.drive:
+            if not self._drive(pose, age):
+                return  # still on the way to a station
+            if self.goal_index is None:  # no station left
+                self._say("every station visited")
+                self.finish()
+                return
         front = self._stable_view(dc.FRONT)
         d435 = self._stable_view(dc.D435)
         if front is None or d435 is None or not self._joints_still():
             return
-        wall = {t: c for t, c in front.items() if t in self.targets["wall_ids"]}
-        if not wall or not d435:
-            self._nag("the chassis camera must see a wall tag and the D435 any calibration tag; "
-                      f"now front {sorted(front)}, D435 {sorted(d435)}")
+        wall = {t: c for t, c in front.items() if t in self.wall_ids}
+        shared = set(wall) & set(d435)
+        floor = set(d435) & self.floor_ids
+        if not shared or not floor:
+            self._nag("need a wall tag seen by both cameras and a floor tag in the D435; "
+                      f"now front {sorted(front)}, D435 {sorted(d435)}. "
+                      + ("Too close to the wall? Stand 1.1-1.5 m away." if not floor else "Turn toward the wall tags."))
+            return
+        if pose is None:
             return
         joints = self._current_joints()
-        poses = self._wall_poses(wall)
-        novel, chassis_moved = self._novel(poses, joints)
-        need = int(self.get_parameter("check_captures" if self.mode == "check" else "target_captures").value)
         if self.mode == "check":
-            if len(self.session.captures) < need and (novel or len(self.session.captures) >= 1):
-                self._take(front, d435, joints, chassis_only=True, force=True)
-        elif novel:
-            self._take(front, d435, joints, chassis_only=chassis_moved)
-        if len(self.session.captures) >= need:
+            last = self.session.captures[-1].stamp if self.session.captures else 0.0
+            if len(self.session.captures) < self._need() and time.time() - last >= float(self.get_parameter("stable_seconds").value):
+                self._take(front, d435, joints, pose)
+        elif self.drive or self._novel(pose):  # driving: we are on a new station
+            self._take(front, d435, joints, pose)
+            self.goal_index = None
+        elif not self.drive:
+            self._guide(pose)
+        if len(self.session.captures) >= self._need():
             self.finish()
+        elif self.mode == "calibrate" and self.stations and len(self._visited()) == len(self.stations) \
+                and len(self.session.captures) >= int(self.get_parameter("min_captures").value):
+            self._say("every station captured")
+            self.finish()
+
+    def _drive(self, pose, age):
+        """Drive toward the next station. True once there and stopped (ready to capture)."""
+        if pose is None or age > float(self.get_parameter("lost_seconds").value):
+            self._stop()
+            self.settle_since = None
+            self._nag("chassis camera lost the wall tags: stopped. Put the robot 1.1-1.5 m from the wall, facing it.")
+            return False
+        lo, hi = self.targets.get("distance_range", [1.1, 1.5])
+        if not (lo - 0.25 <= -pose[0] <= hi + 0.35) or abs(pose[1]) > 0.6:
+            self._stop()
+            self._nag(f"chassis at {-pose[0]:.2f} m from the wall, {pose[1]:+.2f} m sideways: outside the station area; "
+                      "place it roughly in front of the tags first")
+            return False
+        if self.goal_index is None:
+            self.goal_index = self._next_station(pose)
+            self.phase = "slide"
+            if self.goal_index is None:
+                self._stop()
+                return True
+            self._say(f"driving to station {self.goal_index + 1}/{len(self.stations)}: {describe_move(pose, self.stations[self.goal_index])}")
+        vx, vy, wz, self.phase = dc.station_twist(
+            pose, self.stations[self.goal_index], self.phase,
+            max_speed=float(self.get_parameter("max_speed").value),
+            max_turn=float(self.get_parameter("max_turn").value),
+            pos_tol=float(self.get_parameter("pos_tol").value),
+            yaw_tol=math.radians(float(self.get_parameter("yaw_tol_deg").value)))
+        if self.phase != "done":
+            self.settle_since = None
+            self._publish(vx, vy, wz)
+            return False
+        self._stop()
+        now = time.monotonic()
+        if self.settle_since is None:
+            self.settle_since = now
+        # Wait out the stable window after the wheels stop, so the views are of a still chassis.
+        return now - self.settle_since >= float(self.get_parameter("stable_seconds").value) + 0.3
+
+    def _publish(self, vx, vy, wz):
+        if self.cmd_pub is None:
+            return
+        if self.manual_move:
+            msg = TwistStamped()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = "base_link"
+            msg.twist.linear.x, msg.twist.linear.y, msg.twist.angular.z = float(vx), float(vy), float(wz)
+        else:
+            msg = Twist()
+            msg.linear.x, msg.linear.y, msg.angular.z = float(vx), float(vy), float(wz)
+        try:
+            self.cmd_pub.publish(msg)
+        except Exception as error:  # context already shut down
+            self.get_logger().warning(f"could not publish to {self.get_parameter('cmd_topic').value}: {error}")
+
+    def _prepare_manual_move(self):
+        """Linkhou Move: manual control mode, parking off (as tile_navigate's manual_move)."""
+        from move.srv import SetControlMode, SetParkingMode
+
+        for srv, name, field, value in ((SetControlMode, "/move/SetControlMode", "mode", 1),
+                                        (SetParkingMode, "/move/SetParkingMode", "enable", False)):
+            client = self.create_client(srv, name)
+            if not client.wait_for_service(timeout_sec=5.0):
+                raise RuntimeError(f"{name} is not available: is the Linkhou Move driver running?")
+            request = srv.Request()
+            setattr(request, field, value)
+            future = client.call_async(request)
+            rclpy.spin_until_future_complete(self, future, timeout_sec=5.0)
+            result = future.result() if future.done() else None
+            if result is None:
+                raise RuntimeError(f"{name} did not answer")
+            self._say(f"{name} -> {field}={value}: code {result.error_code} {result.error_msg}")
+
+    def _stop(self):
+        self._publish(0.0, 0.0, 0.0)
+
+    def _guide(self, pose):
+        k = self._next_station(pose)
+        if k is not None:
+            self._nag(f"next: station {k + 1}/{len(self.stations)}: {describe_move(pose, self.stations[k])}")
 
     def _nag(self, text):
         now = time.monotonic()
@@ -280,52 +478,29 @@ class D435CalibNode(Node):
             self.last_report = now
             self._say(text)
 
-    def _wall_poses(self, wall):
-        cam = self.cams[dc.FRONT]
-        poses = {}
-        for tag, corners in wall.items():
-            solved = solve_tag(corners, self.session.tag_sizes[tag], cam.K, cam.D)
-            if solved is not None:
-                poses[tag] = solved[0]
-        return poses
-
-    def _novel(self, poses, joints):
+    def _novel(self, pose):
         move = float(self.get_parameter("min_move").value)
         turn = math.radians(float(self.get_parameter("min_turn_deg").value))
-        jmin = float(self.get_parameter("min_joint_change").value)
-        chassis_new = True
-        joints_new = True
-        for old_poses, old_joints in self.signatures:
-            shared = set(old_poses) & set(poses)
-            if shared:
-                tag = min(shared)
-                dist, ang = dc.pose_delta(old_poses[tag], poses[tag])
-                same_place = dist < move and ang < turn
-            else:
-                same_place = False
-            same_joints = all(abs(old_joints[n] - joints[n]) < jmin for n in self.chain.names)
-            if same_place:
-                chassis_new = False
-                if same_joints:
-                    joints_new = False
-        return (chassis_new or joints_new), chassis_new
+        return all(math.hypot(p[0] - pose[0], p[1] - pose[1]) >= move or abs(_wrap(p[2] - pose[2])) >= turn
+                   for p in self.capture_poses)
 
-    def _take(self, front, d435, joints, chassis_only, force=False):
+    def _take(self, front, d435, joints, pose):
         cams = self.session.cameras
         for name, cam in self.cams.items():
             cams.setdefault(name, {"K": cam.K, "D": cam.D, "source": cam.source})
         obs = [dc.Observation(dc.FRONT, t, c) for t, c in front.items()] + [dc.Observation(dc.D435, t, c) for t, c in d435.items()]
-        capture = dc.Capture(joints, obs, stamp=time.time(), label=f"{len(self.session.captures) + 1}")
-        self.session.captures.append(capture)
-        self.signatures.append((self._wall_poses({t: c for t, c in front.items() if t in self.targets["wall_ids"]}), joints))
+        label = f"{len(self.session.captures) + 1} at ({-pose[0]:.2f} m, {pose[1]:+.2f} m, {math.degrees(pose[2]):+.1f} deg)"
+        self.session.captures.append(dc.Capture(joints, obs, stamp=time.time(), label=label))
+        self.capture_poses.append(tuple(float(v) for v in pose))
+        if self.first_joints is None:
+            self.first_joints = joints
+        elif any(abs(joints[n] - self.first_joints[n]) > 0.01 for n in self.chain.names):
+            self.get_logger().warning("the waist moved since the first capture: keep it still for the whole calibration")
         self._save_captures()
-        shared = sorted(set(front) & set(d435))
         self._say(
-            f"capture {len(self.session.captures)}: front {sorted(front)}, D435 {sorted(d435)}, shared {shared}, "
-            f"waist " + ", ".join(f"{n}={joints[n]:+.3f}" for n in self.chain.names)
+            f"capture {label}: front {sorted(front)}, D435 {sorted(d435)}; "
+            + (f"stations done {len(self._visited())}/{len(self.stations)}" if self.mode == "calibrate" else "")
         )
-        if self.mode == "calibrate":
-            self._coverage()
 
     def _save_captures(self):
         if self.captures_file is None:
@@ -336,33 +511,10 @@ class D435CalibNode(Node):
         self.captures_file.parent.mkdir(parents=True, exist_ok=True)
         self.captures_file.write_text(json.dumps(data))
 
-    def _coverage(self):
-        """Which distances, angles and waist poses are still missing."""
-        dists, yaws = [], []
-        for capture in self.session.captures:
-            poses = self._wall_poses({o.tag: o.corners for o in capture.observations if o.camera == dc.FRONT and o.tag in self.targets["wall_ids"]})
-            if not poses:
-                continue
-            T = poses[min(poses)]
-            dists.append(float(T[2, 3]) + float(self.base_T_front[0, 3]))
-            normal = T[:3, 2]
-            yaws.append(math.degrees(math.atan2(normal[0], -normal[2])))
-        bins = {"0.9-1.05 m": (0.85, 1.05), "1.05-1.25 m": (1.05, 1.25), "1.25-1.45 m": (1.25, 1.45), "1.45-1.65 m": (1.45, 1.65)}
-        missing = [k for k, (a, b) in bins.items() if not any(a <= d < b for d in dists)]
-        turned = {"turned left": any(y > 7 for y in yaws), "turned right": any(y < -7 for y in yaws)}
-        poses = {tuple(round(c.joints[n], 2) for n in self.chain.names) for c in self.session.captures}
-        advice = []
-        if missing:
-            advice.append("stand at " + ", ".join(missing) + " from the wall")
-        advice += [f"stop once {k} ~10-15 deg" for k, ok in turned.items() if not ok]
-        if len(poses) < 3:
-            advice.append(f"change the waist pose (so far {len(poses)} distinct)")
-        need = int(self.get_parameter("target_captures").value)
-        self._say(f"  {len(self.session.captures)}/{need} captures. " + ("Next: " + "; ".join(advice) if advice else "Coverage complete: keep varying."))
-
     # -- solve / check ----------------------------------------------------------
 
     def finish(self):
+        self._stop()
         self.done = True
         if self.mode == "check":
             self._check()
@@ -388,11 +540,11 @@ class D435CalibNode(Node):
             self.exit_code = 1
 
 
-def solve_and_save(session, chain, output, node=None, limits=(10.0, 0.3, 5)):
+def solve_and_save(session, chain, output, node=None, limits=(10.0, 0.3, 4)):
     say = (node.get_logger().info if node else print)
     max_mm, max_yaw, holdout = limits
     if len(session.captures) < 6:
-        say(f"only {len(session.captures)} captures; need at least 6 (aim for 20+)")
+        say(f"only {len(session.captures)} captures; need at least 6 (aim for every station)")
         return False
     try:
         result = dc.calibrate(session, chain, holdout_every=holdout, log=say)
@@ -414,10 +566,12 @@ def solve_and_save(session, chain, output, node=None, limits=(10.0, 0.3, 5)):
         result["validation_ok"] = ok
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(result, indent=2))
-    say(
-        f"mount {result['parent']} -> {result['child']}: xyz {result['xyz']} m, rpy {result['rpy_deg']} deg{nominal_note}"
-    )
-    say(f"reprojection rms {result['rms_px']} px; joints covered {result['joint_ranges']}")
+    say(f"mount {result['parent']} -> {result['child']}: xyz {result['xyz']} m, rpy {result['rpy_deg']} deg{nominal_note}")
+    say(f"base_link -> d435 at waist {result['waist_joints']}: xyz {result['base_T_d435_xyz']} m, "
+        f"rpy {result['base_T_d435_rpy_deg']} deg; chassis on the floor {result['chassis_on_floor']}")
+    say(f"reprojection rms {result['rms_px']} px; stations covered {result['coverage']}")
+    if result["waist_fixed"]:
+        say("waist was fixed: exact at this waist pose; other waist poses rely on the URDF torso chain")
     if v["captures"]:
         say(
             f"held-out check on {v['captures']} captures: chassis cameras agree within "
@@ -432,7 +586,12 @@ def solve_and_save(session, chain, output, node=None, limits=(10.0, 0.3, 5)):
 
 
 def main():
-    rclpy.init()
+    try:  # keep the context alive on Ctrl-C, so the last zero twist still goes out
+        from rclpy.signals import SignalHandlerOptions
+
+        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    except (ImportError, TypeError):
+        rclpy.init()
     node = D435CalibNode()
     code = 0
     try:
@@ -449,16 +608,21 @@ def main():
                     int(node.get_parameter("holdout_every").value))) else 1
         else:
             while rclpy.ok() and not node.done:
-                rclpy.spin_once(node, timeout_sec=0.1)
+                rclpy.spin_once(node, timeout_sec=0.05)
             code = node.exit_code
     except KeyboardInterrupt:
+        if node.mode != "solve":
+            node._stop()
         if node.mode == "calibrate" and len(node.session.captures) >= int(node.get_parameter("min_captures").value):
             node.get_logger().info("interrupted: solving the captures so far")
+            node.done = False
             node.finish()
             code = node.exit_code
         else:
             code = 130
     finally:
+        if node.cmd_pub is not None and rclpy.ok():
+            node._stop()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
