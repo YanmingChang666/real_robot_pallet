@@ -49,6 +49,9 @@ class AprilTagNavigate(Node):
         self.declare_parameter("manual_move", False)
         self.declare_parameter("manual_max_linear", 0.15)
         self.declare_parameter("manual_max_yaw", 0.35)
+        # Linkhou executes R(+90 deg) times the body twist we intend. -90 puts
+        # the floor motion back on the planned direction. 0 sends vx/vy unchanged.
+        self.declare_parameter("cmd_axis_deg", -90.0)
         self.manual_move = bool(self.get_parameter("manual_move").value)
         self.via_cmd_vel = self.manual_move
         self.cmd_pub = None
@@ -397,11 +400,15 @@ class AprilTagNavigate(Node):
         if self.manual_move:
             cap = float(self.get_parameter("manual_max_linear").value)
             yaw_cap = float(self.get_parameter("manual_max_yaw").value)
+            axis = math.radians(float(self.get_parameter("cmd_axis_deg").value))
+            c, s = math.cos(axis), math.sin(axis)
+            sent_x = c * float(forward) - s * float(lateral)
+            sent_y = s * float(forward) + c * float(lateral)
             msg = TwistStamped()
             msg.header.stamp = self.get_clock().now().to_msg()
             msg.header.frame_id = "base_link"
-            msg.twist.linear.x = max(-cap, min(cap, float(forward)))
-            msg.twist.linear.y = max(-cap, min(cap, float(lateral)))
+            msg.twist.linear.x = max(-cap, min(cap, sent_x))
+            msg.twist.linear.y = max(-cap, min(cap, sent_y))
             msg.twist.angular.z = max(-yaw_cap, min(yaw_cap, float(turn)))
             self.cmd_pub.publish(msg)
             return
