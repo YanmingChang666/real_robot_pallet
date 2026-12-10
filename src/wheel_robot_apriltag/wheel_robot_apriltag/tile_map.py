@@ -231,19 +231,29 @@ class TileMap:
 
     # -- clearance ----------------------------------------------------------------------
 
+    def obstacle_clearance(self, pose):
+        """Smallest gap from the chassis to the pallet, cartons or stand (m)."""
+        return min(footprint_gap(pose, self.half, rect) for rect in self.obstacles.values())
+
+    def floor_clearance(self, pose):
+        """Smallest gap from a chassis corner to the mapped floor edge (m). Negative when outside."""
+        x0, y0, x1, y1 = self.floor
+        return min(min(px - x0, x1 - px, py - y0, y1 - py) for px, py in chassis_corners(pose, self.half))
+
     def clearance(self, pose):
         """Smallest gap from the chassis to the pallet, cartons, stand or the floor edge (m)."""
-        gaps = [footprint_gap(pose, self.half, rect) for rect in self.obstacles.values()]
-        x0, y0, x1, y1 = self.floor
-        for px, py in chassis_corners(pose, self.half):
-            gaps.append(min(px - x0, x1 - px, py - y0, y1 - py))
-        return min(gaps)
+        return min(self.obstacle_clearance(pose), self.floor_clearance(pose))
 
-    def turn_clearance(self, x, y, start_yaw, end_yaw, step=math.radians(2.0)):
-        """Smallest clearance while yawing in place the short way from ``start_yaw`` to ``end_yaw``."""
+    def turn_clearance(self, x, y, start_yaw, end_yaw, step=math.radians(2.0), obstacles_only=False):
+        """Smallest clearance while yawing in place the short way from ``start_yaw`` to ``end_yaw``.
+
+        ``obstacles_only`` ignores the mapped floor edge, so a chassis that is
+        already past the tiles can still turn and drive back in.
+        """
         delta = wrap(end_yaw - start_yaw)
         n = max(1, int(abs(delta) / step))
-        return min(self.clearance((x, y, start_yaw + delta * i / n)) for i in range(n + 1))
+        measure = self.obstacle_clearance if obstacles_only else self.clearance
+        return min(measure((x, y, start_yaw + delta * i / n)) for i in range(n + 1))
 
     # -- paper ---------------------------------------------------------------------------
 
@@ -346,9 +356,13 @@ class TileMap:
     def plan(self, start, goal, margin=0.08, hard=0.01, turn_margin=0.012, resolution=0.05):
         """Axis-aligned route from ``start = (x, y, yaw)`` to ``goal`` (a :class:`Goal`).
 
-        Translation keeps one heading. Cells closer than ``margin`` to anything
-        cost ten times more, cells closer than ``hard`` are walls. The yaw in
-        place happens at the goal if it clears ``turn_margin``, else at the start.
+        Translation keeps one heading. Cells closer than ``margin`` to an
+        obstacle or the floor edge cost ten times more. Cells closer than
+        ``hard`` to the pallet, cartons or stand are walls. The mapped floor
+        edge is not a wall: a pose past the tiles stays drivable and is only
+        made expensive, so the route comes back inside instead of failing.
+        The yaw in place happens at the goal if it clears ``turn_margin``,
+        else at the start.
         """
         free_goal_yaw = goal.yaw is None
         goal_yaw = start[2] if free_goal_yaw else goal.yaw
@@ -362,7 +376,9 @@ class TileMap:
             return [(a[0], a[1])] + points
 
         def can_turn(at, a, b):
-            return abs(wrap(b - a)) < 1e-3 or self.turn_clearance(at[0], at[1], a, b) >= turn_margin
+            return abs(wrap(b - a)) < 1e-3 or self.turn_clearance(
+                at[0], at[1], a, b, obstacles_only=True
+            ) >= turn_margin
 
         # One heading for the whole drive: turn in place at the start if needed,
         # drive, turn in place at the goal if needed. With paper on the floor all
@@ -455,11 +471,17 @@ class TileMap:
                 if key == (si, sj):
                     cost_cache[key] = 1.0
                 else:
-                    gap = self.clearance((xs[i], ys[j], yaw))
-                    if gap < hard:
+                    pose = (xs[i], ys[j], yaw)
+                    obs = self.obstacle_clearance(pose)
+                    if obs < hard:
                         cost_cache[key] = None
                     else:
+                        floor_gap = self.floor_clearance(pose)
+                        gap = min(obs, floor_gap)
                         cost = 10.0 if gap < margin else 1.0
+                        if floor_gap < hard:
+                            # Past the tiles: keep the cell, but pay to re-enter.
+                            cost += 8.0 + 20.0 * (hard - floor_gap)
                         if paper:
                             wheels = offsets + np.array((xs[i], ys[j]))
                             on = int(np.count_nonzero(self._sheet_distance(wheels).min(axis=1) < reach))
