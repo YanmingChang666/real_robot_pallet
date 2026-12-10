@@ -2,10 +2,12 @@
 
 Inputs
 * ``/odom`` (``wheel_odometry`` or the chassis ``/controller/odom``): smooth,
-  fast, drifts with distance. On the Linkhou controller the integrated
-  axes are a quarter-turn off ``base_link`` (forward is reported as left,
-  left as backward). ``odom_axis_deg`` rotates that pose back before the
-  filter; the tag fix still removes the remaining drift.
+  fast, drifts with distance. The Linkhou controller integrates x, y in its
+  ``odom`` frame with its wheel heading, but leaves the message yaw at 0;
+  that heading is only in its TF ``odom`` -> ``base_link``.
+  ``odom_yaw_from_tf`` takes the yaw from that TF. Rotating x, y by a fixed
+  angle instead only matched one start heading (the old ``odom_axis_deg``
+  -90 fitted a +90 deg heading and sent the filter sideways at any other).
 * Head D435 and chassis ``front_cam`` images: floor tags (IDs 100..) give
   the chassis pose, pallet tags (300..) give the pallet pose.
 
@@ -114,10 +116,12 @@ class TileLocalize(Node):
         super().__init__("apriltag_tile_localize")
         self.declare_parameter("map_path", "")
         self.declare_parameter("odom_topic", "/controller/odom")
-        # Linkhou /controller/odom: real +X (forward) arrives as +Y, real +Y
-        # (left) arrives as -X. -90 deg maps those axes back onto base_link.
-        # 0 leaves a correct odom (the simulator) unchanged.
+        # Fixed rotation of the odom x, y and twist; 0 for every known source.
         self.declare_parameter("odom_axis_deg", 0.0)
+        # Linkhou /controller/odom: yaw stays 0 while x, y follow the wheel
+        # heading, which only the chassis TF odom -> base_link carries. The
+        # twist is already in base_link. Off for the simulator.
+        self.declare_parameter("odom_yaw_from_tf", False)
         # Linkhou real names; empty string skips that camera / CameraInfo subscription.
         self.declare_parameter("front_image", "/driver/camera/camera_front/image/Data")
         self.declare_parameter("front_info", "")
@@ -234,6 +238,7 @@ class TileLocalize(Node):
         # model follows this TF, so world -> odom has to be rebuilt from it.
         self._tf_base = None
         self._tf_yaw_noted = False
+        self._tf_yaw_waiting = False
         self.create_subscription(TFMessage, "/tf", self._on_tf, 100)
         self.create_subscription(Odometry, str(self.get_parameter("odom_topic").value), self._on_odom, 50)
         def _topic_or_none(raw: str) -> str:
@@ -384,6 +389,20 @@ class TileLocalize(Node):
 
     def _on_odom(self, msg):
         pose, twist = self._align_odom(msg)
+        # With publish_odom_tf the TF is this node's own output, not the chassis heading.
+        if bool(self.get_parameter("odom_yaw_from_tf").value) and not bool(
+            self.get_parameter("publish_odom_tf").value
+        ):
+            tf_base = self._tf_base
+            if tf_base is None:
+                if not self._tf_yaw_waiting:
+                    self._tf_yaw_waiting = True
+                    self.get_logger().warn(
+                        "odom_yaw_from_tf: no TF odom -> base_link from the chassis yet; "
+                        "holding odometry until it arrives"
+                    )
+                return
+            pose = (pose[0], pose[1], tf_base[2])
         t = _stamp_seconds(msg.header.stamp)
         self.buffer.add(t, pose)
         if self.prev_odom_pose is not None:

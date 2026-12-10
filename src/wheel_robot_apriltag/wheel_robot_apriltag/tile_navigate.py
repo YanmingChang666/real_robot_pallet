@@ -167,6 +167,10 @@ class TileNavigate(AprilTagNavigate):
 
     def go_to(self, goal, start=None):
         dry = not bool(self.get_parameter("execute").value)
+        if not dry:
+            # Plan from a tag-checked pose: a start that is only odometry carries
+            # whatever drift built up since the last fix into every leg.
+            self._checkpoint("the route is planned from odometry since the previous fix")
         start = start or self.pose
         self.goal_pub.publish(self._stamp((goal.x, goal.y, goal.yaw if goal.yaw is not None else start[2])))
         try:
@@ -208,7 +212,7 @@ class TileNavigate(AprilTagNavigate):
                     break
                 final = index == last_segment and k == len(points) - 1
                 if final:
-                    self._checkpoint()
+                    self._checkpoint("the last leg runs on odometry since the previous fix")
                 ok = self._leg(px, py, yaw, turning=False, final=final)
         if ok:
             gx, gy = plan.segments[-1][1][-1]
@@ -275,7 +279,7 @@ class TileNavigate(AprilTagNavigate):
             left += 0.3 * abs(wrap(yaw - self.pose[2]))
         return left
 
-    def _checkpoint(self):
+    def _checkpoint(self, without="the last leg runs on odometry since the previous fix"):
         """Hold still until a tag fix newer than the stop arrives, or ``checkpoint_wait`` passes."""
         max_age = float(self.get_parameter("fix_max_age").value)
         if self.last_fix is not None and time.monotonic() - self.last_fix <= max_age:
@@ -289,7 +293,7 @@ class TileNavigate(AprilTagNavigate):
                 self.get_logger().info(f"Checkpoint: fresh tag fix after {time.monotonic() - stopped:.1f} s")
                 return
         self.get_logger().warn(
-            "Checkpoint: no tag in view; the last leg runs on odometry since the previous fix"
+            f"Checkpoint: no tag fix in {float(self.get_parameter('checkpoint_wait').value):.1f} s; {without}"
         )
 
     def _publish_tracks(self, start, plan):
