@@ -23,6 +23,8 @@ ROS 2 workspace for palletizing on a **Linkhou real robot + local NX (192.168.25
 - `ros-humble-rmw-cyclonedds-cpp`, `cv_bridge`, OpenCV, NumPy, AprilTag  
 - Local `/home/nvidia/cyclonedds.xml`, or the repo copy at `config/cyclonedds.xml`  
 - Arms, waist, and lift: the W1 drivers in `~/w1-deploy` are already publishing `/W1/arm/state` and `/W1/body/state`
+- **Lift lower limit in the W1 driver: 20 mm above the lift zero** (`height_mm >= lift_zero_mm + 20`). Lower, the column hits the frame. The URDF (`linear_Link` lower 0.02 m) and `wheel_robot_stack` (`LIFT_MIN`) already stop there, but only the W1 driver can stop the real lift. `w1_joint_bridge` warns if the measured lift goes below the stop.
+- End effector, on each wrist: arm flange (`tool0`) → 44 mm force/torque sensor (`urdf/torque_sensor/torque_sensor.urdf.xacro`) → four-cup vacuum gripper (`urdf/vacuum/vacuum_gripper.urdf.xacro`). Seal face 0.1858 m from the flange (`suction_tcp_L` / `suction_tcp_R`).
 
 ## Build
 
@@ -122,7 +124,7 @@ Look at the pallet with the torso still before each place.
 
 1. **Working**: Cyclone connectivity, camera/lidar RViz, AprilTag localization skeleton, swerve bridge, W1 joint feedback on `/joint_states`  
 2. **Needs calibration**: `base_link → camera_front` extrinsics (static TF in `sensor_view_real.launch.py`)  
-3. **Not done**: real suction-cup IO; commanding the real arms from `stack_boxes`
+3. **Not done**: real vacuum-gripper IO; commanding the real arms from `stack_boxes`
 
 ## Domain isolation
 

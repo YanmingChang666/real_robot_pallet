@@ -65,6 +65,7 @@ from wheel_robot_stack.pattern import (
     BOX,
     GRIP_POINT,
     LIFT_LIMIT,
+    LIFT_MIN,
     STAND_SIZE,
     Slot,
     carry_pairs,
@@ -91,30 +92,14 @@ from wheel_robot_stack.pattern import (
     under_slot,
 )
 
-# MoveIt still carries the Robotiq meshes. In the suction stage those prims are
-# inactive, so the wrist and gripper may overlap the box at the seal pose.
+# The vacuum gripper's cups press into the box at the seal pose, so the
+# gripper links are allowed to touch the box being picked or placed.
 EE_LINKS = ["Link5_L", "Link6_L", "Link7_L", "tool0_L"]
 GRIPPER_LINKS = [
-    "left_robotiq_coupler",
-    "left_robotiq_85_base_link",
-    "left_robotiq_85_left_finger_link",
-    "left_robotiq_85_left_finger_tip_link",
-    "left_robotiq_85_left_inner_knuckle_link",
-    "left_robotiq_85_left_knuckle_link",
-    "left_robotiq_85_right_finger_link",
-    "left_robotiq_85_right_finger_tip_link",
-    "left_robotiq_85_right_inner_knuckle_link",
-    "left_robotiq_85_right_knuckle_link",
-    "right_robotiq_coupler",
-    "right_robotiq_85_base_link",
-    "right_robotiq_85_left_finger_link",
-    "right_robotiq_85_left_finger_tip_link",
-    "right_robotiq_85_right_finger_link",
-    "right_robotiq_85_right_finger_tip_link",
-    "right_robotiq_85_left_inner_knuckle_link",
-    "right_robotiq_85_right_inner_knuckle_link",
-    "right_robotiq_85_left_knuckle_link",
-    "right_robotiq_85_right_knuckle_link",
+    "vacuum_gripper_L",
+    "suction_tcp_L",
+    "vacuum_gripper_R",
+    "suction_tcp_R",
 ]
 ARM_LIMITS = {
     "Link1_L_joint": (-3.11, 3.11),
@@ -134,7 +119,7 @@ _OUTBOARD_LEFT = (1.190, 1.046, -0.319, -2.338, 0.444, -0.598, -0.299)
 
 # Lifts tried for the hover pose over a slot, highest first. The highest one the arm can
 # reach leaves the descent to the prismatic joint alone.
-PLACE_HOVER_LIFTS = (0.28, 0.20, 0.12, 0.06, 0.0)
+PLACE_HOVER_LIFTS = (0.28, 0.20, 0.12, 0.06, LIFT_MIN)
 # Forward waist pitches tried, smallest first, when the upright arm cannot
 # reach the pickup seal (negative leans the chest toward the stand).
 # From the 20 cm pickup stop the seal has no inverse solution until the
@@ -611,7 +596,7 @@ class StackBoxes(CenterPlacementMixin, Node):
                 return False
             step=max(-.025,min(.025,correction))
             commanded_lift += step
-            if 0.0 <= commanded_lift <= LIFT_LIMIT:
+            if LIFT_MIN <= commanded_lift <= LIFT_LIMIT:
                 if not self._follow_lift(commanded_lift,.06):
                     return False
             else:
@@ -1616,7 +1601,7 @@ class StackBoxes(CenterPlacementMixin, Node):
         self._lift_floor = (
             self._lift_now()
             if any(arm.holding for name, arm in self._arms.items() if name != arm_name)
-            else 0.0
+            else LIFT_MIN
         )
         base = getattr(self, "pickup_anchor", self.pickup_base)
         self._stop_wheels()
@@ -1859,7 +1844,7 @@ class StackBoxes(CenterPlacementMixin, Node):
         self.waist_pitch = 0.0
         self.waist_yaw = 0.0
         self._use("left")
-        if not self._move_torso(min(LIFT_LIMIT, max(0.0, self._lift_now()))):
+        if not self._move_torso(min(LIFT_LIMIT, max(LIFT_MIN, self._lift_now()))):
             self.get_logger().warn("the waist did not return upright after the center place")
         pose = self._measured_tool()
         height = pose.position.z if pose is not None else 0.76
@@ -2113,7 +2098,7 @@ class StackBoxes(CenterPlacementMixin, Node):
         pose = self._measured_tool()
         if pose is not None and z - pose.position.z > 0.02:
             self.get_logger().info("retreat raises only the lift, the arm keeps the pose it had when it set the box down")
-            target = min(LIFT_LIMIT, max(0.0, self._lift_now() + (z - pose.position.z)))
+            target = min(LIFT_LIMIT, max(LIFT_MIN, self._lift_now() + (z - pose.position.z)))
             if not self._follow_lift(target, 0.22):
                 return False
             pose = self._measured_tool()
@@ -2829,6 +2814,7 @@ class StackBoxes(CenterPlacementMixin, Node):
         return float(positions[name])
 
     def _move_torso(self, lift):
+        lift = min(LIFT_LIMIT, max(LIFT_MIN, float(lift)))
         # A goal that is already satisfied produces an empty trajectory, which
         # MoveIt reports as INVALID_MOTION_PLAN (-2).
         targets = (
@@ -2942,7 +2928,7 @@ class StackBoxes(CenterPlacementMixin, Node):
             pitch = self.waist_pitch
             yaw = self.waist_yaw
         targets = {
-            "linear_Link": min(LIFT_LIMIT, max(0.0, float(lift))),
+            "linear_Link": min(LIFT_LIMIT, max(LIFT_MIN, float(lift))),
             "waist_pitch_Link": 0.0 if pitch is None else pitch,
             "waist_yaw_Link": 0.0 if yaw is None else yaw,
         }
@@ -3001,7 +2987,7 @@ class StackBoxes(CenterPlacementMixin, Node):
         if pose is None:
             return False
         lift_fix = self._lift_now() + (hover_z - pose.position.z)
-        lift_fix = min(LIFT_LIMIT, max(0.0, lift_fix))
+        lift_fix = min(LIFT_LIMIT, max(LIFT_MIN, lift_fix))
         if abs(lift_fix - self._lift_now()) > 0.01 and not self._follow_lift(lift_fix, 0.18):
             return False
         pose = self._measured_tool()
@@ -3055,15 +3041,15 @@ class StackBoxes(CenterPlacementMixin, Node):
             step = min(0.02, high) if high < 0.04 else min(0.03, high)
             speed = 0.04 if high < 0.04 else 0.08
             target_lift = self._lift_now() - step
-            if target_lift < 0.0:
-                if self._lift_now() > 0.008 and not self._follow_lift(0.0, speed):
+            if target_lift < LIFT_MIN:
+                if self._lift_now() > LIFT_MIN + 0.008 and not self._follow_lift(LIFT_MIN, speed):
                     return False
                 self.get_logger().info("the lift is at its lowest, the arm smoothly covers the remaining height")
                 if not self._aim_arm(x, y, z, pose.position.z, correct_bias=True, speed=0.2):
                     break
                 continue
             before_z = pose.position.z
-            if not self._follow_lift(max(0.0, target_lift), speed):
+            if not self._follow_lift(max(LIFT_MIN, target_lift), speed):
                 return False
             pose = self._measured_tool()
             if pose is None:
@@ -3148,7 +3134,7 @@ class StackBoxes(CenterPlacementMixin, Node):
         preferred = lift_for_tool_z(tool_z)
         lifts = []
         for value in (preferred, self._lift_now(), 0.0, 0.2, 0.4, 0.6):
-            value = min(LIFT_LIMIT, max(0.0, float(value)))
+            value = min(LIFT_LIMIT, max(LIFT_MIN, float(value)))
             if all(abs(value - other) > 0.03 for other in lifts):
                 lifts.append(value)
         return lifts
@@ -3328,9 +3314,9 @@ class StackBoxes(CenterPlacementMixin, Node):
         # Changing it between the pick and the lift-off is what produced the
         # empty torso plan.
         if fixed_lift is not None:
-            lifts = [min(LIFT_LIMIT, max(0.0, float(fixed_lift)))]
+            lifts = [min(LIFT_LIMIT, max(LIFT_MIN, float(fixed_lift)))]
         else:
-            current_lift = min(LIFT_LIMIT, max(0.0, self._lift_now()))
+            current_lift = min(LIFT_LIMIT, max(LIFT_MIN, self._lift_now()))
             # While a box is on the cup, changing the lift between two short
             # moves is what makes the next inverse solution disappear.
             lifts = [current_lift]
@@ -3691,7 +3677,7 @@ class StackBoxes(CenterPlacementMixin, Node):
             return None
         limits = self._arm().limits
         points = densify_path([(pose.position.x, pose.position.y)] + list(goals), spacing)
-        lift = min(LIFT_LIMIT, max(0.0, self._lift_now()))
+        lift = min(LIFT_LIMIT, max(LIFT_MIN, self._lift_now()))
         saved_seed = self._arm().seed
         previous = {name: float(current[name]) for name in limits}
         solutions = []
@@ -4000,11 +3986,11 @@ class StackBoxes(CenterPlacementMixin, Node):
                 f"the cup is below contact height {abs(drop) * 100:.1f} cm, raise first, then descend"
             )
             return False
-        floor = getattr(self, "_lift_floor", 0.0)
+        floor = max(LIFT_MIN, getattr(self, "_lift_floor", LIFT_MIN))
         raw_target = self._lift_now() - drop
         # The lift is already on its stop. Raising the other cup cannot create
         # travel that does not exist, and that swing is what drops the held box.
-        if raw_target < -0.01:
+        if raw_target < LIFT_MIN - 0.01:
             self.get_logger().info(
                 f"lift is already at {self._lift_now():.3f} m, do not raise the other hand; the pick arm descends"
             )
@@ -4044,7 +4030,7 @@ class StackBoxes(CenterPlacementMixin, Node):
         self.get_logger().info(
             f"the pick lowers only the lift {self._lift_now() - target_lift:.3f} m, the arm stays above the box"
         )
-        if abs(target_lift - self._lift_now()) > 0.01 and not self._follow_lift(max(0.0, target_lift), 0.16):
+        if abs(target_lift - self._lift_now()) > 0.01 and not self._follow_lift(max(LIFT_MIN, target_lift), 0.16):
             return False
         if limited:
             self.get_logger().info("the other hand is still holding a box, the arm covers the remaining descent")
@@ -4174,8 +4160,8 @@ class StackBoxes(CenterPlacementMixin, Node):
         if solved is not None:
             arm_only = {name: solved[name] for name in self._arm().limits}
             lift_cmd = float(solved["linear_Link"])
-            floor = getattr(self, "_lift_floor", 0.0)
-            if floor > 0.01:
+            floor = getattr(self, "_lift_floor", LIFT_MIN)
+            if floor > LIFT_MIN + 0.01:
                 lift_cmd = max(lift_cmd, floor)
             if not self._move_torso(lift_cmd):
                 return False
@@ -4374,12 +4360,11 @@ class StackBoxes(CenterPlacementMixin, Node):
             arm_links = list(arm.ee)
             if self.pick_clearance and arm.name == self.side:
                 arm_links = arm_links + arm.upper
-            # The Robotiq meshes are inactive in the suction stage, but MoveIt
-            # still carries them on the wrist. They have to be allowed against
-            # the box or the descent stops about 10 cm up.
+            # The cups press into the box at the seal, so the gripper has to
+            # be allowed against it or the descent stops short.
             grippers = [
                 name for name in GRIPPER_LINKS
-                if name.startswith("left_" if arm.name == "left" else "right_")
+                if name.endswith("_L" if arm.name == "left" else "_R")
             ]
             links.extend(arm_links)
             links.extend(grippers)

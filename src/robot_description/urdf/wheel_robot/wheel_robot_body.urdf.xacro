@@ -95,8 +95,9 @@
       link="linear_Link" />
     <axis
       xyz="0 0 1" />
+    <!-- Lowest stop 20 mm above the lift zero: below it the column hits the frame. -->
     <limit
-      lower="0"
+      lower="0.02"
       upper="0.7"
       effort="100"
       velocity="1.0" />

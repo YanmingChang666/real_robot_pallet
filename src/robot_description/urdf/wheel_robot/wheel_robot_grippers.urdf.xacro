@@ -1,6 +1,17 @@
 <?xml version="1.0"?>
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro">
-  <!-- Fragment: dual Robotiq 2F-85 on Link7_L / Link7_R. Requires robotiq_85_gripper macro. -->
+  <!-- Fragment: on each wrist (Link7_L / Link7_R), a force/torque sensor on the
+       arm flange (tool0) and a four-cup vacuum gripper on the sensor.
+       tool0 -> torque_sensor (44 mm) -> vacuum_gripper -> suction_tcp (141.8 mm):
+       the seal face is 0.1858 m from tool0. -->
+  <xacro:include filename="$(find robot_description)/urdf/torque_sensor/torque_sensor.urdf.xacro"/>
+  <xacro:include filename="$(find robot_description)/urdf/vacuum/vacuum_gripper.urdf.xacro"/>
+
+  <!-- Roll of the gripper about the tool axis. At pi/2 the vacuum fitting
+       points forward and outboard on both arms in the downward pick pose, and
+       clears the torso in the nav_tuck pose (at 0 the left fitting hits it).
+       Must match ROLL_DEG in wheel_robot_moveit_config/scripts/apply_vacuum_gripper_usd.py. -->
+  <xacro:property name="vacuum_gripper_roll" value="${pi/2}"/>
 
   <link name="tool0_L"/>
   <joint name="Link7_L_tool0_joint" type="fixed">
@@ -9,33 +20,12 @@
     <parent link="Link7_L"/>
     <child link="tool0_L"/>
   </joint>
-
-  <link name="left_robotiq_coupler">
-    <visual>
-      <geometry>
-        <mesh filename="package://robot_description/meshes/coupler.stl"/>
-      </geometry>
-    </visual>
-    <collision>
-      <geometry>
-        <mesh filename="package://robot_description/meshes/coupler.stl"/>
-      </geometry>
-    </collision>
-    <inertial>
-      <origin xyz="2.073e-05 1.45286e-03 -1.1049e-03" rpy="0 0 0"/>
-      <mass value="0.168"/>
-      <inertia ixx="6.69695624e-05" ixy="5.21511788e-09" ixz="-2.74383009e-08"
-               iyy="7.85088161e-05" iyz="5.41105193e-07" izz="1.41819717e-04"/>
-    </inertial>
-  </link>
-  <joint name="left_robotiq_coupler_joint" type="fixed">
-    <origin xyz="0 0 0.004" rpy="0 0 ${pi/2}"/>
-    <parent link="tool0_L"/>
-    <child link="left_robotiq_coupler"/>
-  </joint>
-  <xacro:robotiq_85_gripper prefix="left_" parent="left_robotiq_coupler">
-    <origin xyz="0 0 0.004" rpy="0 ${-pi/2} ${pi}"/>
-  </xacro:robotiq_85_gripper>
+  <xacro:torque_sensor side="L" parent="tool0_L">
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </xacro:torque_sensor>
+  <xacro:vacuum_gripper side="L" parent="torque_sensor_L_tool">
+    <origin xyz="0 0 0" rpy="0 0 ${vacuum_gripper_roll}"/>
+  </xacro:vacuum_gripper>
 
   <link name="tool0_R"/>
   <joint name="Link7_R_tool0_joint" type="fixed">
@@ -44,31 +34,10 @@
     <parent link="Link7_R"/>
     <child link="tool0_R"/>
   </joint>
-
-  <link name="right_robotiq_coupler">
-    <visual>
-      <geometry>
-        <mesh filename="package://robot_description/meshes/coupler.stl"/>
-      </geometry>
-    </visual>
-    <collision>
-      <geometry>
-        <mesh filename="package://robot_description/meshes/coupler.stl"/>
-      </geometry>
-    </collision>
-    <inertial>
-      <origin xyz="2.073e-05 1.45286e-03 -1.1049e-03" rpy="0 0 0"/>
-      <mass value="0.168"/>
-      <inertia ixx="6.69695624e-05" ixy="5.21511788e-09" ixz="-2.74383009e-08"
-               iyy="7.85088161e-05" iyz="5.41105193e-07" izz="1.41819717e-04"/>
-    </inertial>
-  </link>
-  <joint name="right_robotiq_coupler_joint" type="fixed">
-    <origin xyz="0 0 0.004" rpy="0 0 ${pi/2}"/>
-    <parent link="tool0_R"/>
-    <child link="right_robotiq_coupler"/>
-  </joint>
-  <xacro:robotiq_85_gripper prefix="right_" parent="right_robotiq_coupler">
-    <origin xyz="0 0 0.004" rpy="0 ${-pi/2} ${pi}"/>
-  </xacro:robotiq_85_gripper>
+  <xacro:torque_sensor side="R" parent="tool0_R">
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </xacro:torque_sensor>
+  <xacro:vacuum_gripper side="R" parent="torque_sensor_R_tool">
+    <origin xyz="0 0 0" rpy="0 0 ${vacuum_gripper_roll}"/>
+  </xacro:vacuum_gripper>
 </robot>

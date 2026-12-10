@@ -1,0 +1,72 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <!-- Four-cup vacuum gripper (assets/grippers/vacuum_gripper.STL, millimetres).
+
+       Gripper frame = the parent joint origin = centre of the 80 x 80 mm mount
+       plate on the flange. +Z runs out through the cups, +Y along the vacuum
+       fitting on the side of the body, +X completes the frame.
+
+       STL -> gripper frame: x = X - 76.067, y = Z - 76.067, z = 142.218 - Y (mm).
+       Cups: 2 x 2, 34 mm diameter, 49.5 mm pitch, centred on the tool axis.
+       Seal face: z = 0.1418 m. suction_tcp_<side> sits there, axes as above.
+
+       Collision is three boxes (body, cup pad, fitting) instead of the
+       71k-triangle mesh. Mass is an estimate: weigh the gripper and replace it. -->
+  <xacro:property name="vacuum_seal_z" value="0.1418"/>
+
+  <xacro:macro name="vacuum_gripper" params="side parent *origin">
+
+    <joint name="vacuum_gripper_${side}_joint" type="fixed">
+      <parent link="${parent}"/>
+      <child link="vacuum_gripper_${side}"/>
+      <xacro:insert_block name="origin"/>
+    </joint>
+
+    <link name="vacuum_gripper_${side}">
+      <visual>
+        <origin xyz="-0.076067 -0.076067 0.142218" rpy="${-pi/2} 0 0"/>
+        <geometry>
+          <mesh filename="package://robot_description/meshes/vacuum_gripper/vacuum_gripper.STL"
+                scale="0.001 0.001 0.001"/>
+        </geometry>
+        <material name="vacuum_gripper_grey">
+          <color rgba="0.62 0.64 0.68 1"/>
+        </material>
+      </visual>
+      <!-- Body and mount plate: 115 x 100 mm, flange to the cup bases. -->
+      <collision>
+        <origin xyz="0 0 0.0485" rpy="0 0 0"/>
+        <geometry>
+          <box size="0.115 0.100 0.097"/>
+        </geometry>
+      </collision>
+      <!-- Cup pad: the four cups and their bellows down to the seal face. -->
+      <collision>
+        <origin xyz="0 0 0.1195" rpy="0 0 0"/>
+        <geometry>
+          <box size="0.087 0.087 0.045"/>
+        </geometry>
+      </collision>
+      <!-- Vacuum fitting on the +Y side of the body. -->
+      <collision>
+        <origin xyz="0.0007 0.1074 0.0430" rpy="0 0 0"/>
+        <geometry>
+          <box size="0.017 0.128 0.018"/>
+        </geometry>
+      </collision>
+      <inertial>
+        <origin xyz="0 0.0012 0.054" rpy="0 0 0"/>
+        <mass value="0.8"/>
+        <inertia ixx="0.00201" ixy="0" ixz="0" iyy="0.00222" iyz="0" izz="0.00155"/>
+      </inertial>
+    </link>
+
+    <joint name="suction_tcp_${side}_joint" type="fixed">
+      <parent link="vacuum_gripper_${side}"/>
+      <child link="suction_tcp_${side}"/>
+      <origin xyz="0 0 ${vacuum_seal_z}" rpy="0 0 0"/>
+    </joint>
+    <link name="suction_tcp_${side}"/>
+
+  </xacro:macro>
+</robot>

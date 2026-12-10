@@ -3,7 +3,6 @@
   <!-- Root is base_link. lidar_localization publishes odom -> base_link.
        The combined MoveIt launch uses wheel_robot_mobile.urdf.xacro, which
        has the same root plus ros2_control. -->
-  <xacro:include filename="$(find robot_description)/urdf/robotiq/robotiq_85_gripper.urdf.xacro"/>
   <xacro:include filename="$(find robot_description)/urdf/wheel_robot/wheel_robot_body.urdf.xacro"/>
   <xacro:include filename="$(find robot_description)/urdf/wheel_robot/wheel_robot_grippers.urdf.xacro"/>
 

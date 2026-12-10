@@ -100,12 +100,12 @@ ARM_SHOULDER = {
 # to the pallet center, where every inverse solution fails.
 REACH_M = 0.40
 PLACE_REACH = 0.40
-# Cup geometry from create_suction_robot_usd._add_cup. The gold lip is a
-# cylinder of height 0.008 centered at 0.044, so the sealing face is 0.048
-# along tool +Z. The surface-gripper sample point is 0.051 and closes
-# within 0.020.
-LIP_FACE = 0.048
-GRIP_POINT = 0.051
+# tool0 -> 44 mm torque sensor -> four-cup vacuum gripper (141.8 mm), see
+# robot_description/urdf/wheel_robot/wheel_robot_grippers.urdf.xacro.
+# The cup faces seal 0.1858 along tool0 +Z. The surface-gripper sample point
+# sits 3 mm past them, as it did on the old single cup, and closes within 0.020.
+LIP_FACE = 0.1858
+GRIP_POINT = 0.1888
 # The arm stops about 1 cm short. 18 mm of commanded press still leaves the
 # lip in the cardboard after that error, inside the 20 mm grip distance.
 CONTACT_PRESS = 0.018
@@ -118,13 +118,16 @@ APPROACH_HEIGHT = 0.18
 # stays a little above the suction face.
 SHOULDER_Z0 = 0.9105
 LIFT_LIMIT = 0.7
+# Lowest lift stop: 20 mm above the lift zero. Lower, the column hits the frame.
+LIFT_MIN = 0.02
 # Lowest tool0 height the arm can be trusted to reach at lift 0 with the tool
 # pointing down, near base-frame offset (0.09, 0.47). Two stack_boxes runs gave
 # different limits: IK failed at z = 0.283 in one and succeeded down to 0.278
 # (failed at 0.260) in the other, so the real limit is about 0.27-0.28 and moves
-# by a centimetre or two with the base stop error. 0.30 keeps a margin.
+# by a centimetre or two with the base stop error. 0.30 kept a margin at
+# lift 0; the lift now stops at LIFT_MIN, which raises the shoulder 2 cm.
 # Re-measure it for your arm; the checker uses it to flag slots set too low.
-MIN_TOOL_Z = 0.30
+MIN_TOOL_Z = 0.32
 
 # Chassis footprint half extents in the base frame (x, y).
 BASE_HALF = (0.26, 0.24)
@@ -1150,8 +1153,8 @@ def lift_for_tool_z(tool_z, strict=False):
     lift = lift_required(tool_z)
     if strict and lift > LIFT_LIMIT + 1e-9:
         raise ValueError(f"tool z {tool_z:.3f} needs lift {lift:.3f}, limit is {LIFT_LIMIT}")
-    if lift < 0.0:
-        return 0.0
+    if lift < LIFT_MIN:
+        return LIFT_MIN
     if lift > LIFT_LIMIT:
         return LIFT_LIMIT
     return lift

@@ -1,4 +1,4 @@
-"""Fold both arms into the navigation tuck and close the grippers.
+"""Fold both arms into the navigation tuck.
 
 MoveIt plans each arm against the robot body, then executes through the
 FollowJointTrajectory controllers. A straight joint trajectory is sent only
@@ -9,7 +9,7 @@ the arms swing in from the outstretched zero pose.
 import sys
 
 import rclpy
-from control_msgs.action import FollowJointTrajectory, GripperCommand
+from control_msgs.action import FollowJointTrajectory
 from moveit_msgs.action import MoveGroup
 from moveit_msgs.msg import (
     Constraints,
@@ -23,7 +23,6 @@ from sensor_msgs.msg import JointState
 from trajectory_msgs.msg import JointTrajectoryPoint
 
 from wheel_robot_nav.nav_tuck import (
-    GRIPPER_CLOSED,
     LEFT_JOINTS,
     RIGHT_JOINTS,
     TUCK_LEFT,
@@ -43,12 +42,6 @@ class TuckArms(Node):
         self._right = ActionClient(
             self, FollowJointTrajectory, "/right_arm_controller/follow_joint_trajectory"
         )
-        self._grip_left = ActionClient(
-            self, GripperCommand, "/left_gripper_controller/gripper_cmd"
-        )
-        self._grip_right = ActionClient(
-            self, GripperCommand, "/right_gripper_controller/gripper_cmd"
-        )
 
     def _on_joints(self, msg):
         self._joints = dict(zip(msg.name, msg.position))
@@ -58,7 +51,6 @@ class TuckArms(Node):
             self.get_logger().error("move_group is not available")
             return False
         self._wait_for_joints()
-        self._close_grippers()
         left = self._tuck("left_arm", LEFT_JOINTS, TUCK_LEFT, self._left)
         right = self._tuck("right_arm", RIGHT_JOINTS, TUCK_RIGHT, self._right)
         if left and right:
@@ -71,19 +63,6 @@ class TuckArms(Node):
                 return
             rclpy.spin_once(self, timeout_sec=0.1)
         self.get_logger().warn("no /joint_states yet; planning from MoveIt's current state")
-
-    def _close_grippers(self):
-        goal = GripperCommand.Goal()
-        goal.command.position = GRIPPER_CLOSED
-        goal.command.max_effort = 40.0
-        for client, name in (
-            (self._grip_left, "left gripper"),
-            (self._grip_right, "right gripper"),
-        ):
-            if not client.wait_for_server(timeout_sec=15.0):
-                self.get_logger().warn(f"{name} controller is not available")
-                continue
-            self._wait_action(client, goal, 20.0, name)
 
     def _tuck(self, group, names, positions, trajectory_client):
         self.get_logger().info(f"planning {group} to the navigation tuck")

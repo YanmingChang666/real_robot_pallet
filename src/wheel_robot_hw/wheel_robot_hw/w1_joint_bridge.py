@@ -9,6 +9,9 @@ or sends a motion command.
 
 URDF names match robot_description/urdf/wheel_robot/wheel_robot.urdf.
 Revolute joints are radians. linear_Link is metres above lift_zero_mm.
+The lift's lowest stop is lift_min_m (0.02 m, as in the URDF): below it the
+column hits the frame. This bridge cannot stop the lift; it warns when the
+feedback is below that stop, which means the W1 lift limit is not set.
 Waist URDF axes point along -Y and -Z, so pitch_sign and yaw_sign default to -1.
 """
 
@@ -27,6 +30,8 @@ RIGHT = [f"Link{i}_R_joint" for i in range(1, 8)]
 PITCH = "waist_pitch_Link"
 YAW = "waist_yaw_Link"
 LIFT = "linear_Link"
+# Lowest lift stop above lift_zero_mm, metres. Same as the URDF lower limit.
+LIFT_MIN_M = 0.02
 
 
 def _finite(value):
@@ -148,6 +153,7 @@ def bridge_main(args=None):
     node.declare_parameter("pitch_sign", -1.0)
     node.declare_parameter("yaw_sign", -1.0)
     node.declare_parameter("lift_zero_mm", 0.0)
+    node.declare_parameter("lift_min_m", LIFT_MIN_M)
     node.declare_parameter("rate_hz", 20.0)
     node.declare_parameter("w1_domain_id", 21)
     node.declare_parameter("stale_s", 2.0)
@@ -233,6 +239,14 @@ def bridge_main(args=None):
         )
         if not joints:
             return
+        lift_min = float(node.get_parameter("lift_min_m").value)
+        for name, position in joints:
+            if name == LIFT and position < lift_min - 0.002:
+                node.get_logger().warn(
+                    f"lift at {position * 1000.0:.1f} mm, below its {lift_min * 1000.0:.0f} mm stop: "
+                    "set the W1 lift lower limit to lift_zero_mm + 20 mm",
+                    throttle_duration_sec=5.0,
+                )
         message = JointState()
         message.header.stamp = node.get_clock().now().to_msg()
         message.name = [name for name, _position in joints]

@@ -9,7 +9,7 @@
     <parent link="base_link" />
     <child link="linear_Link" />
     <axis xyz="0 0 1" />
-    <limit effort="100" lower="0" upper="0.7" velocity="1.0" />
+    <limit effort="100" lower="0.02" upper="0.7" velocity="1.0" />
   </joint>
   <joint name="waist_pitch_Link" type="revolute">
     <origin rpy="0 0 0" xyz="0.19 0 0" />

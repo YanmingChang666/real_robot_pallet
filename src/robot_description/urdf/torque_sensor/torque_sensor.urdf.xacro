@@ -1,0 +1,63 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <!-- Wrist force/torque sensor (assets/grippers/torque_sensor.STL, millimetres).
+       It sits between the arm flange (tool0) and the vacuum gripper.
+
+       torque_sensor_<side> = centre of the flat 75 mm arm-side face, +Z through
+       the sensor toward the tool. STL -> sensor frame: subtract
+       (37.789, 37.539, 32.803) mm, no rotation.
+       torque_sensor_<side>_tool = centre of the raised tool-side boss, z = 0.044 m.
+       The gripper mounts there.
+
+       The cable connector sticks out sideways at about +X+Y. Mass is an
+       estimate: weigh the sensor and replace it. -->
+  <xacro:property name="torque_sensor_thickness" value="0.044"/>
+
+  <xacro:macro name="torque_sensor" params="side parent *origin">
+
+    <joint name="torque_sensor_${side}_joint" type="fixed">
+      <parent link="${parent}"/>
+      <child link="torque_sensor_${side}"/>
+      <xacro:insert_block name="origin"/>
+    </joint>
+
+    <link name="torque_sensor_${side}">
+      <visual>
+        <origin xyz="-0.037789 -0.037539 -0.032803" rpy="0 0 0"/>
+        <geometry>
+          <mesh filename="package://robot_description/meshes/torque_sensor/torque_sensor.STL"
+                scale="0.001 0.001 0.001"/>
+        </geometry>
+        <material name="torque_sensor_dark">
+          <color rgba="0.30 0.31 0.33 1"/>
+        </material>
+      </visual>
+      <collision>
+        <origin xyz="0 0 0.022" rpy="0 0 0"/>
+        <geometry>
+          <cylinder radius="0.0375" length="0.044"/>
+        </geometry>
+      </collision>
+      <!-- Cable connector. -->
+      <collision>
+        <origin xyz="0.036 0.038 0.0208" rpy="0 0 0"/>
+        <geometry>
+          <box size="0.012 0.016 0.015"/>
+        </geometry>
+      </collision>
+      <inertial>
+        <origin xyz="0 0 0.0217" rpy="0 0 0"/>
+        <mass value="0.35"/>
+        <inertia ixx="0.000180" ixy="0" ixz="0" iyy="0.000180" iyz="0" izz="0.000246"/>
+      </inertial>
+    </link>
+
+    <joint name="torque_sensor_${side}_tool_joint" type="fixed">
+      <parent link="torque_sensor_${side}"/>
+      <child link="torque_sensor_${side}_tool"/>
+      <origin xyz="0 0 ${torque_sensor_thickness}" rpy="0 0 0"/>
+    </joint>
+    <link name="torque_sensor_${side}_tool"/>
+
+  </xacro:macro>
+</robot>
