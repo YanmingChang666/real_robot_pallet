@@ -226,6 +226,7 @@ class D435CalibNode(Node):
         self.image_counts = {dc.FRONT: 0, dc.D435: 0}
         self.started = time.monotonic()
         self.joint_history = collections.deque()
+        self.last_joints_at = None  # monotonic time of the last /joint_states
         self.joints = None
         self.session = dc.Session.from_targets(self.targets, {}, self.base_T_front, str(self.chain.path))
         self.capture_poses = []  # live chassis pose of each capture
@@ -330,6 +331,7 @@ class D435CalibNode(Node):
         self.model_pub.publish(out)
 
     def _on_joints(self, msg):
+        self.last_joints_at = time.monotonic()
         self._relay_joints(msg.name, msg.position)
         values = {n: float(v) for n, v in zip(msg.name, msg.position) if n in self.chain.names}
         if not values:
@@ -707,8 +709,14 @@ class D435CalibNode(Node):
         """TF, tag rays, the calibrated transforms and the two-camera agreement. Safe to call every tick."""
         if self.view_pub is None:
             return
+        no_joints = self.fixed_joints is None and (
+            self.last_joints_at is None or time.monotonic() - self.last_joints_at > 1.0)
         if self.model_pub is not None and self.fixed_joints is not None:
             self._relay_joints(list(self.fixed_joints), list(self.fixed_joints.values()))
+        elif self.model_pub is not None and no_joints:
+            # Without joint values robot_state_publisher cannot place the waist and arm links,
+            # and RViz leaves them at the fixed frame's origin (standing at the wall tags).
+            self._relay_joints([], [])
         problem = self._camera_problem()
         if problem:
             self._nag(problem)
@@ -773,6 +781,11 @@ class D435CalibNode(Node):
         elif pose_front is None or pose_d435 is None:
             who = "chassis camera" if pose_front is None else "D435"
             state, headline, hint = WARN, f"{who.upper()} SEES NO WALL TAG", "turn toward the wall tags"
+        elif self.mount is None:
+            state, headline = WARN, "NOT CALIBRATED"
+            gap = still if still is not None else moving
+            hint = ("run: tools/calibrate_d435.sh calibrate" +
+                    (f"   (map pose is {gap[0]:.0f} mm / {gap[1]:.1f} deg off)" if gap else ""))
         elif still is not None:
             state = GOOD if ok(*still) else BAD
             headline = f"{'PASS' if ok(*still) else 'OVER'}  {still[0]:.1f} mm  {still[1]:.2f} deg"
@@ -783,8 +796,6 @@ class D435CalibNode(Node):
         if hint is None:
             hint = (f"{len(self.samples)} stop{'' if len(self.samples) == 1 else 's'}  median {median[0]:.1f} mm {median[1]:.2f} deg  "
                     f"max {worst[0]:.1f} mm {worst[1]:.2f} deg" if median else "measuring...")
-        if self.mount is None:
-            hint = "NOT CALIBRATED (map pose)  " + hint
         next_station = None
         if self.mode == "calibrate" and self.stations and pose_front is not None:
             next_station = self._next_station(pose_front)
@@ -794,6 +805,8 @@ class D435CalibNode(Node):
         waist = self._waist_moved()
         if waist:
             hint += f"   waist {waist}"
+        if no_joints:
+            hint += f"   NO {self.get_parameter('joint_states_topic').value}: waist drawn at 0 (tools/w1_joint_bridge.sh?)"
 
         # -- markers ----------------------------------------------------------------
         array = MarkerArray()
@@ -944,9 +957,15 @@ class D435CalibNode(Node):
         return marker
 
     def _error_glyph(self, pose_front, pose_d435, rgb):
-        """Arrow from the chassis camera's chassis centre toward the D435's, x VIEW_GAIN, plus the yaw gap."""
-        dx, dy = (pose_d435[0] - pose_front[0]) * VIEW_GAIN, (pose_d435[1] - pose_front[1]) * VIEW_GAIN
-        dyaw = _wrap(pose_d435[2] - pose_front[2]) * VIEW_GAIN
+        """Arrow from the chassis camera's chassis centre toward the D435's, magnified, plus the yaw gap.
+
+        Millimetres are drawn VIEW_GAIN times larger; a gap that would come out longer than
+        0.6 m (an uncalibrated D435 is decimetres off) is drawn smaller, down to true size.
+        """
+        gap = math.hypot(pose_d435[0] - pose_front[0], pose_d435[1] - pose_front[1])
+        gain = VIEW_GAIN if gap * VIEW_GAIN <= 0.6 else max(1.0, 0.6 / max(gap, 1e-9))
+        dx, dy = (pose_d435[0] - pose_front[0]) * gain, (pose_d435[1] - pose_front[1]) * gain
+        dyaw = _wrap(pose_d435[2] - pose_front[2]) * gain
         out = []
         arrow = self._marker("error", 0, Marker.ARROW)
         arrow.scale.x, arrow.scale.y, arrow.scale.z = 0.02, 0.045, 0.06
@@ -962,7 +981,7 @@ class D435CalibNode(Node):
             fan.points += [start, Point(x=float(pose_front[0] + reach * math.cos(yaw)),
                                         y=float(pose_front[1] + reach * math.sin(yaw)), z=0.03)]
         out.append(fan)
-        out.append(self._text("error", 2, f"x{VIEW_GAIN:.0f}", (pose_front[0] + dx, pose_front[1] + dy, 0.12), 0.04, rgb))
+        out.append(self._text("error", 2, f"x{gain:.0f}" if gain > 1.05 else "true size", (pose_front[0] + dx, pose_front[1] + dy, 0.12), 0.04, rgb))
         return out
 
     def _station_markers(self, next_station):
