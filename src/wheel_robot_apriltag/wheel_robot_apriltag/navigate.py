@@ -49,9 +49,12 @@ class AprilTagNavigate(Node):
         self.declare_parameter("manual_move", False)
         self.declare_parameter("manual_max_linear", 0.15)
         self.declare_parameter("manual_max_yaw", 0.35)
-        # Linkhou executes R(+90 deg) times the body twist we intend. -90 puts
-        # the floor motion back on the planned direction. 0 sends vx/vy unchanged.
-        self.declare_parameter("cmd_axis_deg", -90.0)
+        # Rotation applied to the body twist before ManualMoveCmd. 0: the Linkhou
+        # chassis drives ManualMoveCmd in base_link as sent (nav_miss_2: teleop
+        # vx/vy and tag-measured motion agree within a few mm/s). The 90 deg
+        # error seen earlier was the odometry yaw, fixed in tile_localize; -90
+        # here turned "drive forward" into "drive right".
+        self.declare_parameter("cmd_axis_deg", 0.0)
         self.manual_move = bool(self.get_parameter("manual_move").value)
         self.via_cmd_vel = self.manual_move
         self.cmd_pub = None
