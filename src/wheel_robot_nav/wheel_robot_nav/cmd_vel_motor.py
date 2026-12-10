@@ -22,6 +22,11 @@ class CmdVelMotor(Node):
         self.declare_parameter("max_linear", 0.15)
         self.declare_parameter("max_yaw", 0.4)
         self.declare_parameter("manual_mode", True)
+        # Stopped: send this many zero twists, then go quiet. Streaming zeros at
+        # cmd_hz forever cancels every other /move/ManualMoveCmd publisher (the
+        # AprilTag navigator, DRIVE=1 calibration) and the chassis does not move.
+        self.declare_parameter("idle_zeros", 10)
+        self.idle_sent = 0
         self.pub = self.create_publisher(TwistStamped, "/move/ManualMoveCmd", 10)
         self.create_subscription(Twist, "cmd_vel", self._on_twist, 10)
         self.vx = 0.0
@@ -78,6 +83,11 @@ class CmdVelMotor(Node):
     def _publish(self):
         if not self._moving():
             self.vx = self.vy = self.wz = 0.0
+            if self.idle_sent >= int(self.get_parameter("idle_zeros").value):
+                return
+            self.idle_sent += 1
+        else:
+            self.idle_sent = 0
         msg = TwistStamped()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = "base_link"
@@ -97,6 +107,7 @@ def main():
     finally:
         node.vx = node.vy = node.wz = 0.0
         node.last_cmd = None
+        node.idle_sent = 0
         try:
             node._publish()
         except Exception:

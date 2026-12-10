@@ -55,6 +55,10 @@ class AprilTagNavigate(Node):
         if self.manual_move:
             self.cmd_pub = self.create_publisher(TwistStamped, "/move/ManualMoveCmd", 10)
             self._prepare_manual_move()
+            # Any other ManualMoveCmd publisher (cmd_vel_motor left running after
+            # teleop streams zero twists at 20 Hz) cancels every command sent here.
+            self._rival_noted = None
+            self.create_timer(2.0, self._check_rival_publishers)
         self.steer_pub = self.create_publisher(JointState, "isaac_wheel_steer", 10)
         self.drive_pub = self.create_publisher(JointState, "isaac_wheel_drive", 10)
         self.path_pub = self.create_publisher(Path, "apriltag/path", 10)
@@ -233,7 +237,7 @@ class AprilTagNavigate(Node):
         goal = (float(x), float(y), float(yaw))
         while rclpy.ok() and self.get_clock().now() < deadline:
             if not self._pose_fresh():
-                self._send(hold, [0.0, 0.0, 0.0, 0.0])
+                self._hold_still(hold)
                 self.sleep(0.05)
                 continue
             base_x, base_y, base_yaw = self.pose
@@ -251,7 +255,7 @@ class AprilTagNavigate(Node):
                 if settled == 0:
                     settle_yaw = base_yaw
                 settled += 1
-                self._send(hold, [0.0, 0.0, 0.0, 0.0])
+                self._hold_still(hold)
                 # Hold until the filtered yaw stops moving. A short settle
                 # accepts the pose while the chassis is still coasting.
                 yaw_settled = settle_yaw is not None and abs(wrap(base_yaw - settle_yaw)) <= 0.02
@@ -419,6 +423,29 @@ class AprilTagNavigate(Node):
         drive.velocity = [float(value) for value in drives]
         self.steer_pub.publish(steer)
         self.drive_pub.publish(drive)
+
+    def _hold_still(self, hold):
+        """Zero motion on the interface that drives the chassis."""
+        if self.via_cmd_vel:
+            self._send_twist(0.0, 0.0, 0.0)
+        else:
+            self._send(hold, [0.0, 0.0, 0.0, 0.0])
+
+    def _check_rival_publishers(self):
+        others = sorted(
+            f"{info.node_namespace.rstrip('/')}/{info.node_name}"
+            for info in self.get_publishers_info_by_topic("/move/ManualMoveCmd")
+            if info.node_name != self.get_name()
+        )
+        if others and others != self._rival_noted:
+            self.get_logger().error(
+                f"other publisher(s) on /move/ManualMoveCmd: {', '.join(others)}. Their commands (cmd_vel_motor "
+                "sends zero twists at 20 Hz while idle) cancel the navigator's and the chassis will not move. "
+                "Stop them (Ctrl-C the teleop / cmd_vel_motor) before navigating."
+            )
+        elif not others and self._rival_noted:
+            self.get_logger().info("no other /move/ManualMoveCmd publisher now")
+        self._rival_noted = others
 
     def _stop_wheels(self):
         for _ in range(4):

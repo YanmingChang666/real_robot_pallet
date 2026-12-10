@@ -214,6 +214,9 @@ class D435CalibNode(Node):
         }
         self.detector = Detector()
         self.frames = {dc.FRONT: collections.deque(), dc.D435: collections.deque()}
+        self.image_topics = {}
+        self.image_counts = {dc.FRONT: 0, dc.D435: 0}
+        self.started = time.monotonic()
         self.joint_history = collections.deque()
         self.joints = None
         self.session = dc.Session.from_targets(self.targets, {}, self.base_T_front, str(self.chain.path))
@@ -254,6 +257,7 @@ class D435CalibNode(Node):
             reliability = ReliabilityPolicy.RELIABLE if name == dc.D435 else ReliabilityPolicy.BEST_EFFORT
             sensor = QoSProfile(depth=2, reliability=reliability, history=HistoryPolicy.KEEP_LAST)
             self.create_subscription(Image, image_topic, lambda m, n=name: self._on_image(n, m), sensor)
+            self.image_topics[name] = (image_topic, "best effort" if reliability == ReliabilityPolicy.BEST_EFFORT else "reliable")
             info_topic = _topic(g(info_param))
             if info_topic:
                 self.create_subscription(CameraInfo, info_topic, self.cams[name].on_info, sensor)
@@ -336,6 +340,7 @@ class D435CalibNode(Node):
         if cam.K is None or (cam.source or "").startswith("map"):
             cam.on_image_size(gray.shape[1], gray.shape[0])
         found = {tag: corners for tag, corners in self.detector.detect(gray) if tag in self.ids}
+        self.image_counts[name] += 1
         now = time.monotonic()
         buffer = self.frames[name]
         buffer.append((now, found))
@@ -343,6 +348,25 @@ class D435CalibNode(Node):
             buffer.popleft()
 
     # -- capture loop ------------------------------------------------------------
+
+    def _camera_problem(self):
+        """Which camera is silent, in words; None when both deliver images."""
+        grace = 3.0  # subscriptions and the first frames need a moment
+        if time.monotonic() - self.started < grace:
+            return None
+        problems = []
+        for name, label in ((dc.FRONT, "chassis camera"), (dc.D435, "D435")):
+            if self.frames[name]:
+                continue
+            topic, qos = self.image_topics.get(name, ("?", "?"))
+            if self.image_counts[name] == 0:
+                problems.append(f"NO IMAGES from the {label} on {topic} ({qos}) since start")
+            else:
+                problems.append(f"the {label} stopped sending images on {topic} ({qos}) after {self.image_counts[name]} frames")
+        if not problems:
+            return None
+        return ("; ".join(problems) + ". Captures need both cameras. Check: ros2 topic hz <topic>, "
+                "ros2 topic info -v <topic> (publisher, reliability), and the camera driver.")
 
     def _window(self, name):
         span = float(self.get_parameter("stable_seconds").value)
@@ -431,9 +455,10 @@ class D435CalibNode(Node):
             self._nag(f"waiting for waist joint states on {self.get_parameter('joint_states_topic').value} "
                       "(tools/w1_joint_bridge.sh running? or set fixed_joints:='lift,pitch,yaw')")
             return
-        if any(c.K is None for c in self.cams.values()):
+        problem = self._camera_problem()
+        if problem or any(c.K is None for c in self.cams.values()):
             self._stop()
-            self._nag("waiting for images from both cameras")
+            self._nag(problem or "waiting for images from both cameras")
             return
         pose, age = self._live_pose()
         if self.drive:
@@ -625,8 +650,8 @@ class D435CalibNode(Node):
         """
         sizes = self.session.tag_sizes
         front_cam, d435_cam = self.cams[dc.FRONT], self.cams[dc.D435]
-        front = {t: c for t, c in front.items() if t in self.wall_ids}
-        d435 = {t: c for t, c in d435.items() if t in self.wall_ids}
+        front = {t: c for t, c in front.items() if t in self.wall_ids} if front_cam.K is not None else {}
+        d435 = {t: c for t, c in d435.items() if t in self.wall_ids} if d435_cam.K is not None else {}
         front_world = {tag: self._tag_pose(tag) for tag in front if self._tag_pose(tag) is not None}
         d435_world = {tag: self._tag_pose(tag) for tag in d435 if self._tag_pose(tag) is not None}
         pose_front = dc.chassis_from_wall(front, front_world, sizes, front_cam.K, front_cam.D, self.base_T_front)
@@ -692,9 +717,9 @@ class D435CalibNode(Node):
             return
         if self.model_pub is not None and self.fixed_joints is not None:
             self._relay_joints(list(self.fixed_joints), list(self.fixed_joints.values()))
-        if any(cam.K is None for cam in self.cams.values()):
-            self._nag("waiting for images from both cameras")
-            return
+        problem = self._camera_problem()
+        if problem:
+            self._nag(problem)
         front = self._latest(dc.FRONT) or {}
         d435 = self._latest(dc.D435) or {}
         sizes = self.session.tag_sizes
@@ -703,8 +728,11 @@ class D435CalibNode(Node):
         pose_front, pose_d435 = self._poses_from(front, d435, base_T_d435)
         on_model = self.model_pub is not None and mounted
         transforms = []
-        if pose_front is not None:
-            transforms.append(self._send_tf("calib", "base_link", dc.planar(pose_front)))
+        # base_link from the chassis camera (the reference); without its view, from the
+        # D435 so the robot model, the D435 and the tags stay in one tree.
+        anchor_pose = pose_front if pose_front is not None else pose_d435
+        if anchor_pose is not None:
+            transforms.append(self._send_tf("calib", "base_link", dc.planar(anchor_pose)))
             transforms.append(self._send_tf("base_link", "camera_front", self.base_T_front))
             if not on_model:
                 transforms.append(self._send_tf("base_link", "d435_optical", base_T_d435))
@@ -802,8 +830,12 @@ class D435CalibNode(Node):
             lines.append(waist)
         lines += [f"accuracy {live}", f"accuracy {session}", " | ".join(parts)]
 
+        if pose_front is None and pose_d435 is not None:
+            lines.insert(0, "NO CHASSIS-CAMERA VIEW: base_link placed by the D435; no accuracy, no captures")
+        if problem:
+            lines.insert(0, problem)
         text = self._marker("accuracy", 0, Marker.TEXT_VIEW_FACING)
-        anchor = pose_front if pose_front is not None else (0.0, 0.0, 0.0)
+        anchor = anchor_pose if anchor_pose is not None else (0.0, 0.0, 0.0)
         text.pose.position.x, text.pose.position.y, text.pose.position.z = float(anchor[0]), float(anchor[1]), 1.9
         text.scale.z = 0.06
         text.color.r, text.color.g, text.color.b = (0.2, 1.0, 0.3) if passed else (1.0, 0.55, 0.2)
