@@ -15,6 +15,19 @@ def wrap(angle):
     return math.atan2(math.sin(angle), math.cos(angle))
 
 
+def direction_gap(commanded, measured, min_speed=0.04):
+    """Signed angle (rad) from the commanded to the measured planar velocity.
+
+    None while either is slower than ``min_speed`` m/s (starting, stopping,
+    re-steering), where the direction says nothing.
+    """
+    if measured is None:
+        return None
+    if math.hypot(*commanded) < min_speed or math.hypot(*measured) < min_speed:
+        return None
+    return wrap(math.atan2(measured[1], measured[0]) - math.atan2(commanded[1], commanded[0]))
+
+
 def _final_yaw_rate(error):
     """Brisk when the heading is still far, then taper so the last part stops cleanly."""
     magnitude = abs(error)

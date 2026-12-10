@@ -5,6 +5,7 @@ the way. At the stop it rotates in place so +X faces the pallet. The pickup
 stop faces the stand instead. Arms and suction are not commanded.
 """
 
+import collections
 import math
 import time
 
@@ -23,7 +24,7 @@ from wheel_robot_stack.pattern import (
     base_is_clear,
 )
 
-from wheel_robot_apriltag.motion import finish_step, holonomic_twist, wrap
+from wheel_robot_apriltag.motion import direction_gap, finish_step, holonomic_twist, wrap
 from wheel_robot_apriltag.waypoints import tour, translate_leg
 
 
@@ -55,11 +56,21 @@ class AprilTagNavigate(Node):
         # error seen earlier was the odometry yaw, fixed in tile_localize; -90
         # here turned "drive forward" into "drive right".
         self.declare_parameter("cmd_axis_deg", 0.0)
+        # Stop a leg when the chassis keeps moving this far (deg) off the
+        # commanded direction for direction_check_s seconds. 0 disables.
+        self.declare_parameter("direction_check_deg", 60.0)
+        self.declare_parameter("direction_check_s", 1.5)
+        self.pose_history = collections.deque(maxlen=200)
         self.manual_move = bool(self.get_parameter("manual_move").value)
         self.via_cmd_vel = self.manual_move
         self.cmd_pub = None
         if self.manual_move:
             self.cmd_pub = self.create_publisher(TwistStamped, "/move/ManualMoveCmd", 10)
+            # Printed so a log shows which build is driving (nav_miss_3 still ran -90).
+            self.get_logger().info(
+                f"ManualMoveCmd: body twist rotated by cmd_axis_deg="
+                f"{float(self.get_parameter('cmd_axis_deg').value):.1f} before sending"
+            )
             self._prepare_manual_move()
             # Any other ManualMoveCmd publisher (cmd_vel_motor left running after
             # teleop streams zero twists at 20 Hz) cancels every command sent here.
@@ -78,6 +89,22 @@ class AprilTagNavigate(Node):
         yaw = math.atan2(2.0 * quat.w * quat.z, 1.0 - 2.0 * quat.z * quat.z)
         self.pose = (msg.pose.pose.position.x, msg.pose.pose.position.y, yaw)
         self.pose_time = self.get_clock().now()
+        self.pose_history.append((time.monotonic(), self.pose))
+
+    def _measured_body_velocity(self, window=0.6):
+        """Chassis velocity in base_link over the last ``window`` s of the pose, or None."""
+        if len(self.pose_history) < 2:
+            return None
+        t1, p1 = self.pose_history[-1]
+        for t0, p0 in reversed(self.pose_history):
+            if t1 - t0 >= window:
+                break
+        else:
+            return None
+        dt = t1 - t0
+        dx, dy = (p1[0] - p0[0]) / dt, (p1[1] - p0[1]) / dt
+        c, s = math.cos(p0[2]), math.sin(p0[2])
+        return c * dx + s * dy, -s * dx + c * dy
 
     def _on_wheels(self, msg):
         self.wheel_state = msg
@@ -240,6 +267,9 @@ class AprilTagNavigate(Node):
         steer_pause = 0.0
         phase = "slide"
         last_report = self.get_clock().now()
+        off_since = None
+        check_deg = float(self.get_parameter("direction_check_deg").value)
+        check_s = float(self.get_parameter("direction_check_s").value)
         goal = (float(x), float(y), float(yaw))
         while rclpy.ok() and self.get_clock().now() < deadline:
             if not self._pose_fresh():
@@ -306,6 +336,22 @@ class AprilTagNavigate(Node):
             # chassis into the pallet and then freezes the final heading.
             if self.via_cmd_vel:
                 self._send_twist(forward, lateral, turn)
+                gap = direction_gap((forward, lateral), self._measured_body_velocity()) if check_deg > 0 else None
+                if gap is None or abs(gap) <= math.radians(check_deg):
+                    off_since = None
+                elif off_since is None:
+                    off_since = time.monotonic()
+                elif time.monotonic() - off_since >= check_s:
+                    self._stop_wheels()
+                    axis = float(self.get_parameter("cmd_axis_deg").value)
+                    self.get_logger().error(
+                        f"Chassis moves {math.degrees(gap):+.0f} deg off the commanded direction "
+                        f"for {check_s:.1f} s (cmd_axis_deg={axis:.1f}); stopping. If the chassis "
+                        f"obeys ManualMoveCmd as sent, cmd_axis_deg should be about "
+                        f"{math.degrees(wrap(math.radians(axis) - gap)):.0f}; otherwise check the "
+                        "odometry yaw in tile_localize"
+                    )
+                    return False
             elif not aligned and steer_pause < 0.50:
                 drives = [0.0, 0.0, 0.0, 0.0]
                 steer_pause += 0.05

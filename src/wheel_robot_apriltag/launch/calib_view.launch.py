@@ -8,12 +8,23 @@ Frames (the calibration node publishes all but the robot links)
     calib -> base_d435                      chassis as the D435 places it (should sit on base_link)
     calib -> tag_<id>                       calibration sheets (solved poses once calibrated)
 
+All of it lives on a private TF tree (/calib_view/tf, /calib_view/tf_static) with its own
+/calib_view/robot_description, so the main stack can keep running: on /tf, calib -> base_link
+would be a second parent of base_link next to the chassis controller's odom -> base_link.
+
 Without ``urdf_path`` there is no robot model, and the node publishes
 base_link -> d435_optical directly. The joint relay (/calib_view/joint_states) comes from the node,
 which fills the joints nobody publishes (wheels) with 0, like tile_view_real.
 """
 
 import os
+
+# The view's own TF tree and model description (see the module docstring).
+PRIVATE = [
+    ("/tf", "/calib_view/tf"),
+    ("/tf_static", "/calib_view/tf_static"),
+    ("/robot_description", "/calib_view/robot_description"),
+]
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
@@ -34,7 +45,7 @@ def _nodes(context, *args, **kwargs):
                 name="calib_view_robot_state_publisher",
                 output="log",
                 parameters=[{"robot_description": urdf}],
-                remappings=[("joint_states", "/calib_view/joint_states")],
+                remappings=[("joint_states", "/calib_view/joint_states"), *PRIVATE],
             )
         )
     if LaunchConfiguration("rviz").perform(context).lower() == "true":
@@ -44,7 +55,8 @@ def _nodes(context, *args, **kwargs):
 
             rviz_config = os.path.join(get_package_share_directory("wheel_robot_apriltag"), "config", "calib_watch.rviz")
         actions.append(
-            Node(package="rviz2", executable="rviz2", name="calib_view_rviz", arguments=["-d", rviz_config], output="log")
+            Node(package="rviz2", executable="rviz2", name="calib_view_rviz", arguments=["-d", rviz_config],
+                 remappings=PRIVATE, output="log")
         )
     return actions
 

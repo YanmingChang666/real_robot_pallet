@@ -91,12 +91,8 @@ fi
 VIEW_PID=""
 VIEW_ARGS=()
 if [ "${RVIZ:-1}" = "1" ] && { [ "$MODE" = "watch" ] || [ "$MODE" = "calibrate" ]; }; then
-    # calib -> base_link here would give base_link a second parent next to the localizer's
-    # world -> odom -> base_link, and a second robot model would fight over the arm links.
-    if pgrep -f "[a]priltag_tile_localize" >/dev/null || pgrep -f "[t]ile_view_robot_state_publisher" >/dev/null; then
-        echo "WARNING: tile_nav_real / tile_view_real is running: stop it, or the TF tree has two" >&2
-        echo "         base_link parents and the RViz view jumps between them." >&2
-    fi
+    # The view has its own TF tree (/calib_view/tf, see calib_view.launch.py), so the chassis
+    # controller's odom -> base_link and a running tile_nav_real / tile_view_real do not disturb it.
     # Robot model, as in tools/tile_view_real.sh: ROBOT_MODEL=auto|false, URDF_PATH=... picks another.
     URDF="${URDF_PATH:-}"
     if [ -z "$URDF" ] && [ "${ROBOT_MODEL:-auto}" != "false" ]; then
@@ -114,8 +110,8 @@ if [ "${RVIZ:-1}" = "1" ] && { [ "$MODE" = "watch" ] || [ "$MODE" = "calibrate" 
         VIEW_ARGS+=(-p urdf_path:="$URDF")
         echo "Robot model: $URDF (waist from $JOINTS; d435_optical drawn on waist_yaw_Link with the calibrated mount)."
     fi
-    echo "RViz fixed frame: calib. The text above the robot is the calibration, the live base_link -> d435_optical"
-    echo "and the accuracy (also on /calib/accuracy). Stop the chassis ~3 s to take an accuracy sample. RVIZ=0 skips."
+    echo "RViz: stop the chassis ~3 s facing the wall to measure. Green PASS / red OVER above the wall,"
+    echo "bars fill to the white tick at the limit. Full numbers: terminal and /calib/accuracy. RVIZ=0 skips."
     ros2 launch "$ROOT/src/wheel_robot_apriltag/launch/calib_view.launch.py" "${LAUNCH_ARGS[@]}" >/dev/null 2>&1 &
     VIEW_PID=$!
 fi

@@ -93,12 +93,16 @@ is exact at the waist pose used (also saved as `base_T_d435`); other waist poses
    loses them. Keep the e-stop in hand the first time. It solves after the 12 stations (Ctrl-C solves early)
    and writes `calib/d435_calib.json` (held-out check: both cameras within 10 mm / 0.3°). Run from a
    terminal, the RViz window then stays up in watch mode with the new result (Ctrl-C ends; `WATCH_AFTER=0` skips).
-5. `tools/calibrate_d435.sh watch` (any time; stop `tile_nav_real` / `tile_view_real` first): move only the chassis.
-   RViz (fixed frame `calib`) shows the robot model with the live waist, the calibrated
-   `waist_yaw_Link → d435_optical`, `camera_front`, the tags and each camera's rays. `base_d435` is where the D435
-   puts the chassis; with a good calibration it sits on `base_link`. The text above the robot gives the
-   calibration (mount, solve rms, held-out check), the live `base_link → d435_optical`, and the accuracy: stop the
-   chassis facing the wall ~3 s and both cameras' chassis poses are compared (median / max over the stops).
+5. `tools/calibrate_d435.sh watch` (any time, also while `tile_nav_real` runs: the view has its own TF tree on
+   `/calib_view/tf`): move only the chassis, and stop ~3 s facing the wall to measure. In RViz:
+   - above the wall: **PASS / OVER** with the two cameras' disagreement at the last stop (green / red), a hint line
+     (what to do next, or median / max over the stops), and two bars (position, heading) that reach the white
+     tick at the limit (10 mm / 0.3°);
+   - on the floor: the chassis outline from the chassis camera (white) and from the D435 (yellow), and an arrow
+     for their difference drawn ×20; in `calibrate`, the stations (green done, blue next, grey left);
+   - tags green when both cameras see them, orange when one does; rays pink (chassis camera) and yellow (D435).
+   The full numbers (calibration, live `base_link → d435_optical`, tag distances) go to the terminal at every stop
+   and to `/calib/accuracy`.
 
 **Every day** – `tools/start_tile_nav.sh`: park facing the wall 1.1–1.5 m away first. It runs
 `tools/calibrate_d435.sh check` (~30 s: both cameras must place the chassis within 10 mm / 0.3°), then starts

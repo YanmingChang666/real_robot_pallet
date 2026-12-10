@@ -44,7 +44,7 @@ from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, Image, JointState
 from std_msgs.msg import String
-from tf2_ros import TransformBroadcaster
+from tf2_msgs.msg import TFMessage
 from visualization_msgs.msg import Marker, MarkerArray
 
 from wheel_robot_apriltag import calib_layout
@@ -55,6 +55,11 @@ import cv2
 from wheel_robot_apriltag.urdf_chain import CONFIG_DIR, Chain
 
 TARGETS = CONFIG_DIR / "calib_targets.json"
+
+# View colours: one meaning each, everywhere in the calibration view.
+GOOD, WARN, BAD, IDLE = (0.25, 0.85, 0.35), (1.0, 0.65, 0.15), (0.95, 0.25, 0.2), (0.6, 0.6, 0.6)
+FRONT_RGB, D435_RGB, NEXT_RGB = (1.0, 0.4, 0.8), (1.0, 0.85, 0.2), (0.3, 0.6, 1.0)
+VIEW_GAIN = 20.0  # the two-camera disagreement is drawn this many times larger
 
 
 def load_camera_yaml(path):
@@ -181,7 +186,8 @@ class D435CalibNode(Node):
         # /calib_view/joint_states): joint relay, and d435_optical hangs off waist_yaw_Link.
         p("urdf_path", "")
         p("watch_after", False)  # calibrate: after the solve, stay in watch mode with the new result
-        p("accuracy_samples", 50)  # still-chassis agreement samples kept for the statistics
+        p("accuracy_samples", 50)
+        p("view_tf_topic", "/calib_view/tf")  # still-chassis agreement samples kept for the statistics
         g = lambda name: self.get_parameter(name).value  # noqa: E731
         self.mode = str(g("mode"))
         self.targets = json.loads(Path(str(g("targets_path"))).read_text())
@@ -206,7 +212,9 @@ class D435CalibNode(Node):
         map_path = str(g("map_path"))
         from wheel_robot_apriltag.tile_map import TileMap
 
-        cameras = TileMap(map_path or None).cameras
+        tile_map = TileMap(map_path or None)
+        cameras = tile_map.cameras
+        self.half = tile_map.half  # chassis half length / width, for the outlines
         self.base_T_front = camera_in_base(cameras["front_cam"])
         self.cams = {
             dc.FRONT: CameraSource(dc.FRONT, cameras["front_cam"], str(g("front_camera_yaml"))),
@@ -230,7 +238,6 @@ class D435CalibNode(Node):
         self.settle_since = None
         self.mount = None
         self.solved_tags = {}
-        self.last_accuracy = 0.0
         self.view_pub = None
         self.model_pub = None
         self.fill_joints = []
@@ -262,7 +269,10 @@ class D435CalibNode(Node):
             if info_topic:
                 self.create_subscription(CameraInfo, info_topic, self.cams[name].on_info, sensor)
         if self.mode in ("watch", "calibrate"):
-            self.tf_broadcaster = TransformBroadcaster(self)
+            # A private TF tree (calib_view.launch.py remaps RViz and its robot_state_publisher
+            # onto it): on /tf, calib -> base_link would be a second parent next to the chassis
+            # controller's odom -> base_link, and the main model's arm links would fight this one.
+            self.view_tf_pub = self.create_publisher(TFMessage, str(g("view_tf_topic")), 100)
             self.view_pub = self.create_publisher(MarkerArray, "calib/view", 10)
             self.accuracy_pub = self.create_publisher(String, "calib/accuracy", 10)
             urdf = str(g("urdf_path")).strip()
@@ -693,24 +703,6 @@ class D435CalibNode(Node):
             lines.append(f"solve: reprojection rms {rms_text} px; no held-out check")
         return lines
 
-    def _waist_line(self):
-        """Note when the waist is away from the pose the calibration was taken at."""
-        if self.mount is None or not self.result or (self.fixed_joints is None and self.joints is None):
-            return None
-        calibrated = self.result.get("waist_joints") or {}
-        now = self._current_joints()
-        moved = []
-        for name, value in calibrated.items():
-            delta = now.get(name, 0.0) - float(value)
-            prismatic = any(n == name and kind == "prismatic" for n, kind, _, _ in self.chain.joints)
-            if prismatic and abs(delta) > 0.005:
-                moved.append(f"{name} {delta * 1000:+.0f} mm")
-            elif not prismatic and abs(delta) > math.radians(0.5):
-                moved.append(f"{name} {math.degrees(delta):+.1f} deg")
-        if not moved:
-            return "waist at the calibration pose"
-        return "waist moved since calibration (" + ", ".join(moved) + "): D435 placed through the URDF torso chain"
-
     def _live_view(self):
         """TF, tag rays, the calibrated transforms and the two-camera agreement. Safe to call every tick."""
         if self.view_pub is None:
@@ -744,53 +736,9 @@ class D435CalibNode(Node):
         for tag in self.session.nominal:
             transforms.append(self._send_tf("calib", f"tag_{tag}", self._tag_pose(tag)))
         if transforms:
-            self.tf_broadcaster.sendTransform(transforms)
+            self.view_tf_pub.publish(TFMessage(transforms=transforms))
 
-        array = MarkerArray()
-        clear = Marker()
-        clear.action = Marker.DELETEALL
-        array.markers.append(clear)
-        array.markers.append(self._frustum(0, "camera_front", front_cam.map_camera, (1.0, 0.4, 0.8)))
-        array.markers.append(self._frustum(1, "d435_optical", d435_cam.map_camera, (1.0, 0.85, 0.2)))
-        for tag in self.session.nominal:
-            pose = self._tag_pose(tag)
-            cube = self._marker("tags", int(tag), Marker.CUBE)
-            cube.pose.position.x, cube.pose.position.y, cube.pose.position.z = (float(v) for v in pose[:3, 3])
-            quat = dc.quat_from_matrix(pose[:3, :3])
-            cube.pose.orientation.x, cube.pose.orientation.y, cube.pose.orientation.z, cube.pose.orientation.w = (float(v) for v in quat)
-            cube.scale.x = cube.scale.y = float(sizes[tag])
-            cube.scale.z = 0.004
-            cube.color.r, cube.color.g, cube.color.b, cube.color.a = (0.2, 0.8, 0.3, 0.8)
-            array.markers.append(cube)
-        parts = []
-        for name, found, camera, origin in (
-            ("front", front, front_cam, pose_front),
-            ("D435", d435, d435_cam, pose_d435),
-        ):
-            bits = []
-            for index, (tag, corners) in enumerate(sorted(found.items())):
-                distance = self._range_m(corners, sizes.get(tag, 0.16), camera)
-                if distance is None:
-                    continue
-                bits.append(f"{tag} {distance:.2f} m")
-                pose = self._tag_pose(tag)
-                base = dc.planar(origin) if origin is not None else None
-                extrinsics = self.base_T_front if name == "front" else base_T_d435
-                if base is None or pose is None:
-                    continue
-                camera_xyz = (base @ extrinsics)[:3, 3]
-                ray = self._marker("rays", (0 if name == "front" else 100) + index, Marker.LINE_LIST)
-                ray.scale.x = 0.008
-                shared = tag in front and tag in d435
-                ray.color.r, ray.color.g, ray.color.b = (0.1, 0.9, 0.2) if shared else (1.0, 0.6, 0.1)
-                ray.points = [
-                    Point(x=float(camera_xyz[0]), y=float(camera_xyz[1]), z=float(camera_xyz[2])),
-                    Point(x=float(pose[0, 3]), y=float(pose[1, 3]), z=float(pose[2, 3])),
-                ]
-                array.markers.append(ray)
-            parts.append(name + " " + (", ".join(bits) if bits else "no tags"))
-
-        # Accuracy: both cameras place the chassis; with a good calibration they agree.
+        # -- accuracy samples (unchanged statistics) ----------------------------
         limit_mm = float(self.get_parameter("max_planar_mm").value)
         limit_yaw = float(self.get_parameter("max_yaw_deg").value)
         kind = "calibrated" if mounted else ("map camera (no waist joints yet)" if self.mount is not None else "map nominal pose")
@@ -799,57 +747,252 @@ class D435CalibNode(Node):
             self.sample_kind = kind
         now = time.monotonic()
         still = self._still_agreement(base_T_d435)
+        ok = lambda mm, deg: mm <= limit_mm and deg <= limit_yaw  # noqa: E731
+        new_sample = False
         if still is not None and now - self.last_sample >= float(self.get_parameter("stable_seconds").value):
             self.samples.append(still)
             self.last_sample = now
-        ok = lambda mm, deg: mm <= limit_mm and deg <= limit_yaw  # noqa: E731
-        if still is not None:
-            live = f"live, still: {still[0]:.1f} mm / {still[1]:.2f} deg -> {'PASS' if ok(*still) else 'OVER LIMIT'}"
-        elif pose_front is not None and pose_d435 is not None:
-            moving = self._disagreement(pose_front, pose_d435)
-            live = (f"moving: {moving[0]:.0f} mm / {moving[1]:.1f} deg (single frames; stop "
-                    f"{float(self.get_parameter('stable_seconds').value):.1f} s to measure)")
-        else:
-            live = "both cameras must see the wall tags to compare"
+            new_sample = True
+        median = worst = None
         if self.samples:
             mm = sorted(s[0] for s in self.samples)
             deg = sorted(s[1] for s in self.samples)
-            median = (mm[len(mm) // 2], deg[len(deg) // 2])
-            verdict = "PASS" if ok(mm[-1], deg[-1]) else ("PASS (median)" if ok(*median) else "FAIL")
-            session = (f"{len(mm)} still samples: median {median[0]:.1f} mm / {median[1]:.2f} deg, "
-                       f"max {mm[-1]:.1f} mm / {deg[-1]:.2f} deg -> {verdict} (limit {limit_mm:.0f} mm / {limit_yaw:.1f} deg)")
-            passed = ok(*median)
-        else:
-            session = f"no still samples yet (limit {limit_mm:.0f} mm / {limit_yaw:.1f} deg): stop the chassis facing the wall"
-            passed = still is not None and ok(*still)
-        rpy = dc._rpy(base_T_d435)
-        lines = self._calibration_lines()
-        lines.append(f"base_link -> d435_optical now ({kind}): xyz {_vec(base_T_d435[:3, 3])} m, rpy {_vec(rpy, 2)} deg")
-        waist = self._waist_line()
-        if waist:
-            lines.append(waist)
-        lines += [f"accuracy {live}", f"accuracy {session}", " | ".join(parts)]
+            median, worst = (mm[len(mm) // 2], deg[len(deg) // 2]), (mm[-1], deg[-1])
+        moving = None
+        if still is None and pose_front is not None and pose_d435 is not None:
+            moving = self._disagreement(pose_front, pose_d435)
 
-        if pose_front is None and pose_d435 is not None:
-            lines.insert(0, "NO CHASSIS-CAMERA VIEW: base_link placed by the D435; no accuracy, no captures")
+        # -- status: one headline, one hint ---------------------------------------
+        shown = still if still is not None else median
         if problem:
-            lines.insert(0, problem)
-        text = self._marker("accuracy", 0, Marker.TEXT_VIEW_FACING)
-        anchor = anchor_pose if anchor_pose is not None else (0.0, 0.0, 0.0)
-        text.pose.position.x, text.pose.position.y, text.pose.position.z = float(anchor[0]), float(anchor[1]), 1.9
-        text.scale.z = 0.06
-        text.color.r, text.color.g, text.color.b = (0.2, 1.0, 0.3) if passed else (1.0, 0.55, 0.2)
-        text.text = "\n".join(lines)
-        array.markers.append(text)
+            state, headline = BAD, "NO IMAGES"
+            hint = "; ".join(f"{label} silent" for name, label in ((dc.FRONT, "chassis camera"), (dc.D435, "D435"))
+                             if not self.frames[name]) + " - see terminal"
+        elif pose_front is None and pose_d435 is None:
+            state, headline, hint = IDLE, "NO WALL TAGS", "face the wall tags, 1.1-1.5 m away"
+        elif pose_front is None or pose_d435 is None:
+            who = "chassis camera" if pose_front is None else "D435"
+            state, headline, hint = WARN, f"{who.upper()} SEES NO WALL TAG", "turn toward the wall tags"
+        elif still is not None:
+            state = GOOD if ok(*still) else BAD
+            headline = f"{'PASS' if ok(*still) else 'OVER'}  {still[0]:.1f} mm  {still[1]:.2f} deg"
+            hint = None
+        else:
+            state, headline = IDLE, "MOVING"
+            hint = f"stop {float(self.get_parameter('stable_seconds').value) + 0.5:.0f} s to measure"
+        if hint is None:
+            hint = (f"{len(self.samples)} stop{'' if len(self.samples) == 1 else 's'}  median {median[0]:.1f} mm {median[1]:.2f} deg  "
+                    f"max {worst[0]:.1f} mm {worst[1]:.2f} deg" if median else "measuring...")
+        if self.mount is None:
+            hint = "NOT CALIBRATED (map pose)  " + hint
+        next_station = None
+        if self.mode == "calibrate" and self.stations and pose_front is not None:
+            next_station = self._next_station(pose_front)
+            if next_station is not None and not problem:
+                hint = (f"station {len(self._visited()) + 1}/{len(self.stations)}: "
+                        f"{describe_move(pose_front, self.stations[next_station])}")
+        waist = self._waist_moved()
+        if waist:
+            hint += f"   waist {waist}"
+
+        # -- markers ----------------------------------------------------------------
+        array = MarkerArray()
+        clear = Marker()
+        clear.action = Marker.DELETEALL
+        array.markers.append(clear)
+        hud_y = 0.0
+        array.markers.append(self._text("hud", 0, headline, (0.0, hud_y, 1.12), 0.10, state))
+        array.markers.append(self._text("hud", 1, hint, (0.0, hud_y, 1.00), 0.045, (0.92, 0.92, 0.92)))
+        for row, (label, value, limit, z) in enumerate((
+            ("position", None if shown is None else shown[0], limit_mm, 0.88),
+            ("heading", None if shown is None else shown[1], limit_yaw, 0.82),
+        )):
+            array.markers += self._gauge(row, label, value, limit, z, hud_y)
+        array.markers.append(self._frustum(0, "camera_front", front_cam.map_camera, FRONT_RGB))
+        array.markers.append(self._frustum(1, "d435_optical", d435_cam.map_camera, D435_RGB))
+        # Chassis as each camera places it; the arrow is their disagreement x VIEW_GAIN.
+        if pose_front is not None:
+            array.markers.append(self._footprint(0, pose_front, (0.95, 0.95, 0.95)))
+        if pose_d435 is not None:
+            array.markers.append(self._footprint(1, pose_d435, D435_RGB))
+        if pose_front is not None and pose_d435 is not None:
+            array.markers += self._error_glyph(pose_front, pose_d435, state)
+        for tag in self.session.nominal:
+            pose = self._tag_pose(tag)
+            both, either = tag in front and tag in d435, tag in front or tag in d435
+            color, alpha = (GOOD, 0.9) if both else ((WARN, 0.9) if either else (IDLE, 0.35))
+            cube = self._marker("tags", int(tag), Marker.CUBE)
+            cube.pose.position.x, cube.pose.position.y, cube.pose.position.z = (float(v) for v in pose[:3, 3])
+            quat = dc.quat_from_matrix(pose[:3, :3])
+            cube.pose.orientation.x, cube.pose.orientation.y, cube.pose.orientation.z, cube.pose.orientation.w = (float(v) for v in quat)
+            cube.scale.x = cube.scale.y = float(sizes[tag])
+            cube.scale.z = 0.004
+            cube.color.r, cube.color.g, cube.color.b = color
+            cube.color.a = alpha
+            array.markers.append(cube)
+            above = pose[:3, 3] + np.array([0.0, 0.0, float(sizes[tag]) * 0.6 + 0.03])
+            array.markers.append(self._text("tag_ids", int(tag), str(tag), above, 0.035, (0.85, 0.85, 0.85)))
+        for name, found, rgb, origin, extrinsics, offset in (
+            ("front", front, FRONT_RGB, pose_front, self.base_T_front, 0),
+            ("D435", d435, D435_RGB, pose_d435, base_T_d435, 100),
+        ):
+            if origin is None:
+                continue
+            camera_xyz = (dc.planar(origin) @ extrinsics)[:3, 3]
+            for index, tag in enumerate(sorted(found)):
+                pose = self._tag_pose(tag)
+                if pose is None:
+                    continue
+                ray = self._marker("rays", offset + index, Marker.LINE_LIST)
+                ray.scale.x = 0.004
+                ray.color.r, ray.color.g, ray.color.b = rgb
+                ray.color.a = 0.7
+                ray.points = [Point(x=float(camera_xyz[0]), y=float(camera_xyz[1]), z=float(camera_xyz[2])),
+                              Point(x=float(pose[0, 3]), y=float(pose[1, 3]), z=float(pose[2, 3]))]
+                array.markers.append(ray)
+        if self.mode == "calibrate" and self.stations:
+            array.markers += self._station_markers(next_station)
         self.view_pub.publish(array)
-        self.accuracy_pub.publish(String(data=" | ".join(lines)))
+
+        # -- text for scripts and the terminal ------------------------------------
+        rpy = dc._rpy(base_T_d435)
+        ranges = []
+        for name, found, camera in (("front", front, front_cam), ("D435", d435, d435_cam)):
+            bits = [f"{tag} {d:.2f} m" for tag in sorted(found)
+                    if (d := self._range_m(found[tag], sizes.get(tag, 0.16), camera)) is not None]
+            ranges.append(name + " " + (", ".join(bits) if bits else "no tags"))
+        detail = self._calibration_lines() + [
+            f"base_link -> d435_optical now ({kind}): xyz {_vec(base_T_d435[:3, 3])} m, rpy {_vec(rpy, 2)} deg",
+            headline, hint, " | ".join(ranges)]
+        if moving is not None:
+            detail.append(f"moving (single frames): {moving[0]:.0f} mm / {moving[1]:.1f} deg")
+        self.accuracy_pub.publish(String(data=" | ".join(detail)))
         if not self.header_said:
             self.header_said = True
             for line in self._calibration_lines():
                 self._say(line)
-        if now - self.last_accuracy > 2.0:
-            self.last_accuracy = now
-            self._say(f"{live} | {session}")
+            self._say("RViz: big line = accuracy at the last stop (green PASS / red OVER, limit "
+                      f"{limit_mm:.0f} mm / {limit_yaw:.1f} deg); bars fill to the white tick at the limit; "
+                      f"white outline = chassis by the chassis camera, yellow = by the D435, arrow = their "
+                      f"difference x{VIEW_GAIN:.0f}; tags green = both cameras see it, orange = one.")
+        if new_sample:
+            self._say(f"stop {len(self.samples)}: {still[0]:.1f} mm / {still[1]:.2f} deg "
+                      f"-> {'PASS' if ok(*still) else 'OVER LIMIT'}; median {median[0]:.1f} mm / {median[1]:.2f} deg, "
+                      f"max {worst[0]:.1f} mm / {worst[1]:.2f} deg ({ranges[0]}; {ranges[1]})")
+
+    # -- view helpers ---------------------------------------------------------------
+
+    def _waist_moved(self):
+        """Short note of waist joints away from the calibration pose, or None."""
+        if self.mount is None or not self.result or (self.fixed_joints is None and self.joints is None):
+            return None
+        now = self._current_joints()
+        moved = []
+        for name, value in (self.result.get("waist_joints") or {}).items():
+            delta = now.get(name, 0.0) - float(value)
+            prismatic = any(n == name and kind == "prismatic" for n, kind, _, _ in self.chain.joints)
+            short = name.replace("_Link", "").replace("waist_", "")
+            if prismatic and abs(delta) > 0.005:
+                moved.append(f"{short} {delta * 1000:+.0f} mm")
+            elif not prismatic and abs(delta) > math.radians(0.5):
+                moved.append(f"{short} {math.degrees(delta):+.1f} deg")
+        return ", ".join(moved) or None
+
+    def _text(self, ns, mid, text, xyz, height, rgb):
+        marker = self._marker(ns, mid, Marker.TEXT_VIEW_FACING)
+        marker.pose.position.x, marker.pose.position.y, marker.pose.position.z = (float(v) for v in xyz)
+        marker.scale.z = height
+        marker.color.r, marker.color.g, marker.color.b = rgb
+        marker.text = text
+        return marker
+
+    def _gauge(self, row, label, value, limit, z, y0):
+        """Bar along the wall: empty = 0, white tick = the limit, full = twice the limit."""
+        length, half = 0.8, 0.4
+        out = []
+        back = self._marker("gauge", row * 10, Marker.CUBE)
+        back.pose.position.x, back.pose.position.y, back.pose.position.z = -0.005, y0, z
+        back.scale.x, back.scale.y, back.scale.z = 0.004, length, 0.035
+        back.color.r = back.color.g = back.color.b = 0.25
+        out.append(back)
+        tick = self._marker("gauge", row * 10 + 1, Marker.CUBE)
+        tick.pose.position.x, tick.pose.position.y, tick.pose.position.z = -0.012, y0, z
+        tick.scale.x, tick.scale.y, tick.scale.z = 0.004, 0.006, 0.05
+        tick.color.r = tick.color.g = tick.color.b = 1.0
+        out.append(tick)
+        if value is not None:
+            filled = length * min(1.0, value / (2.0 * limit)) if limit > 0 else length
+            bar = self._marker("gauge", row * 10 + 2, Marker.CUBE)
+            # +y is left as seen from the robot: the bar grows from the left end.
+            bar.pose.position.x, bar.pose.position.y, bar.pose.position.z = -0.009, y0 + half - filled / 2.0, z
+            bar.scale.x, bar.scale.y, bar.scale.z = 0.004, max(filled, 0.004), 0.035
+            bar.color.r, bar.color.g, bar.color.b = GOOD if value <= limit else BAD
+            out.append(bar)
+        out.append(self._text("gauge", row * 10 + 3, label, (0.0, y0 + half + 0.13, z), 0.035, (0.8, 0.8, 0.8)))
+        return out
+
+    def _footprint(self, mid, pose, rgb):
+        """Chassis outline on the floor, with a nose line showing its heading."""
+        hx, hy = self.half
+        corners = [(hx, hy), (-hx, hy), (-hx, -hy), (hx, -hy), (hx, hy), (hx + 0.12, 0.0), (hx, -hy)]
+        c, s = math.cos(pose[2]), math.sin(pose[2])
+        marker = self._marker("chassis", mid, Marker.LINE_STRIP)
+        marker.scale.x = 0.01
+        marker.color.r, marker.color.g, marker.color.b = rgb
+        marker.points = [Point(x=float(pose[0] + c * x - s * y), y=float(pose[1] + s * x + c * y), z=0.01 + 0.005 * mid)
+                         for x, y in corners]
+        return marker
+
+    def _error_glyph(self, pose_front, pose_d435, rgb):
+        """Arrow from the chassis camera's chassis centre toward the D435's, x VIEW_GAIN, plus the yaw gap."""
+        dx, dy = (pose_d435[0] - pose_front[0]) * VIEW_GAIN, (pose_d435[1] - pose_front[1]) * VIEW_GAIN
+        dyaw = _wrap(pose_d435[2] - pose_front[2]) * VIEW_GAIN
+        out = []
+        arrow = self._marker("error", 0, Marker.ARROW)
+        arrow.scale.x, arrow.scale.y, arrow.scale.z = 0.02, 0.045, 0.06
+        arrow.color.r, arrow.color.g, arrow.color.b = rgb
+        start = Point(x=float(pose_front[0]), y=float(pose_front[1]), z=0.03)
+        arrow.points = [start, Point(x=float(pose_front[0] + dx), y=float(pose_front[1] + dy), z=0.03)]
+        out.append(arrow)
+        fan = self._marker("error", 1, Marker.LINE_LIST)
+        fan.scale.x = 0.008
+        fan.color.r, fan.color.g, fan.color.b = rgb
+        reach = 0.6
+        for yaw in (pose_front[2], pose_front[2] + dyaw):
+            fan.points += [start, Point(x=float(pose_front[0] + reach * math.cos(yaw)),
+                                        y=float(pose_front[1] + reach * math.sin(yaw)), z=0.03)]
+        out.append(fan)
+        out.append(self._text("error", 2, f"x{VIEW_GAIN:.0f}", (pose_front[0] + dx, pose_front[1] + dy, 0.12), 0.04, rgb))
+        return out
+
+    def _station_markers(self, next_station):
+        out = []
+        done = self._visited()
+        for k, (x, y, yaw) in enumerate(self.stations):
+            if k in done:
+                rgb, alpha = GOOD, 0.8
+            elif k == next_station:
+                rgb, alpha = NEXT_RGB, 0.9
+            else:
+                rgb, alpha = IDLE, 0.4
+            disc = self._marker("stations", k, Marker.CYLINDER)
+            disc.pose.position.x, disc.pose.position.y, disc.pose.position.z = float(x), float(y), 0.003
+            disc.scale.x = disc.scale.y = 0.10 if k == next_station else 0.07
+            disc.scale.z = 0.004
+            disc.color.r, disc.color.g, disc.color.b = rgb
+            disc.color.a = alpha
+            out.append(disc)
+            nose = self._marker("stations", 100 + k, Marker.ARROW)
+            nose.scale.x, nose.scale.y, nose.scale.z = 0.008, 0.02, 0.03
+            nose.color.r, nose.color.g, nose.color.b = rgb
+            nose.color.a = alpha
+            nose.points = [Point(x=float(x), y=float(y), z=0.006),
+                           Point(x=float(x + 0.12 * math.cos(yaw)), y=float(y + 0.12 * math.sin(yaw)), z=0.006)]
+            out.append(nose)
+        if next_station is not None:
+            x, y, _ = self.stations[next_station]
+            out.append(self._text("stations", 999, f"next {next_station + 1}", (x, y, 0.12), 0.05, NEXT_RGB))
+        return out
 
     def _guide(self, pose):
         k = self._next_station(pose)

@@ -5,7 +5,7 @@ Panels:
     Name: Views
 Visualization Manager:
   Displays:
-    - Alpha: 0.6
+    - Alpha: 0.45
       Class: rviz_default_plugins/RobotModel
       Collision Enabled: false
       Description File: ""
@@ -15,9 +15,9 @@ Visualization Manager:
         Durability Policy: Transient Local
         History Policy: Keep Last
         Reliability Policy: Reliable
-        Value: /robot_description
+        Value: /calib_view/robot_description
       Enabled: true
-      Name: Robot (live waist joints)
+      Name: Robot
       TF Prefix: ""
       Update Interval: 0
       Value: true
@@ -27,36 +27,22 @@ Visualization Manager:
       Frame Timeout: 15
       Frames:
         All Enabled: false
-        calib:
-          Value: true
         base_link:
-          Value: true
-        base_d435:
           Value: true
         camera_front:
           Value: true
-        waist_yaw_Link:
-          Value: true
         d435_optical:
           Value: true
-        tag_400:
-          Value: true
-        tag_401:
-          Value: true
-        tag_410:
-          Value: true
-        tag_411:
-          Value: true
-      Marker Scale: 0.4
-      Name: TF (calibration chain)
-      Show Arrows: true
+      Marker Scale: 0.25
+      Name: Camera axes
+      Show Arrows: false
       Show Axes: true
-      Show Names: true
+      Show Names: false
       Update Interval: 0
       Value: true
     - Class: rviz_default_plugins/MarkerArray
       Enabled: true
-      Name: Tags, views, distances
+      Name: Calibration view
       Namespaces:
         {}
       Topic:
@@ -96,7 +82,7 @@ Visualization Manager:
       Value: true
   Enabled: true
   Global Options:
-    Background Color: 48; 48; 48
+    Background Color: 32; 34; 38
     Fixed Frame: calib
     Frame Rate: 30
   Name: root
@@ -111,15 +97,15 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 4
+      Distance: 3.6
       Focal Point:
-        X: -1.2
+        X: -0.6
         Y: 0
-        Z: 0.4
+        Z: 0.5
       Name: Current View
-      Pitch: 0.6
+      Pitch: 0.42
       Target Frame: calib
-      Yaw: 0
+      Yaw: 3.1416
     Saved: ~
 Window Geometry:
   Displays:
