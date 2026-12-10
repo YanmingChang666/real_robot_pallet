@@ -142,7 +142,7 @@ Visualization Manager:
         Depth: 5
         Durability Policy: Volatile
         History Policy: Keep Last
-        Reliability Policy: Best Effort
+        Reliability Policy: Reliable
         Value: /camera/camera/color/image_raw
       Value: true
   Enabled: true

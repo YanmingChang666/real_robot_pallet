@@ -196,7 +196,7 @@ Visualization Manager:
         Depth: 2
         Durability Policy: Volatile
         History Policy: Keep Last
-        Reliability Policy: Best Effort
+        Reliability Policy: Reliable
         Value: /driver/camera/d435/image/Data
       Value: true
     - Class: rviz_default_plugins/Image
@@ -210,7 +210,7 @@ Visualization Manager:
         Depth: 2
         Durability Policy: Volatile
         History Policy: Keep Last
-        Reliability Policy: Best Effort
+        Reliability Policy: Reliable
         Value: /driver/camera/front_cam/image/Data
       Value: true
   Enabled: true

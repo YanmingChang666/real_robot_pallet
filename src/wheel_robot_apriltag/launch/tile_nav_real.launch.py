@@ -35,6 +35,8 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument("front_info", default_value=""),
             DeclareLaunchArgument("odom_topic", default_value="/controller/odom"),
+            # Measured on the chassis: forward is integrated as +Y, left as -X.
+            DeclareLaunchArgument("odom_axis_deg", default_value="-90.0"),
             # Head-D435 mount calibration (tools/calibrate_d435.sh) and lens calibrations.
             DeclareLaunchArgument("d435_calib", default_value=""),
             DeclareLaunchArgument("joint_states_topic", default_value="/joint_states"),
@@ -83,6 +85,9 @@ def generate_launch_description():
                         ),
                         "odom_topic": ParameterValue(
                             LaunchConfiguration("odom_topic"), value_type=str
+                        ),
+                        "odom_axis_deg": ParameterValue(
+                            LaunchConfiguration("odom_axis_deg"), value_type=float
                         ),
                         # The chassis controller already publishes odom -> base_link.
                         # A second copy here flips the model between two yaws.

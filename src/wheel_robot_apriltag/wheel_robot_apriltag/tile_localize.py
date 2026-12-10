@@ -1,7 +1,11 @@
 """Chassis pose on the tile floor: wheel odometry corrected by the printed AprilTags.
 
 Inputs
-* ``/odom`` (``wheel_odometry``): smooth, fast, drifts with distance.
+* ``/odom`` (``wheel_odometry`` or the chassis ``/controller/odom``): smooth,
+  fast, drifts with distance. On the Linkhou controller the integrated
+  axes are a quarter-turn off ``base_link`` (forward is reported as left,
+  left as backward). ``odom_axis_deg`` rotates that pose back before the
+  filter; the tag fix still removes the remaining drift.
 * Head D435 and chassis ``front_cam`` images: floor tags (IDs 100..) give
   the chassis pose, pallet tags (300..) give the pallet pose.
 
@@ -53,7 +57,7 @@ import traceback
 import numpy as np
 import rclpy
 from builtin_interfaces.msg import Time
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped, Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
@@ -91,6 +95,12 @@ def _yaw_of(q):
     return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
 
+def _rotate_xy(x, y, yaw):
+    """Rotate a planar vector by ``yaw`` radians, from reported axes into base_link."""
+    c, s = math.cos(yaw), math.sin(yaw)
+    return c * x - s * y, s * x + c * y
+
+
 def _planar_matrix(pose, z=0.0):
     x, y, yaw = pose
     m = np.eye(4)
@@ -104,6 +114,10 @@ class TileLocalize(Node):
         super().__init__("apriltag_tile_localize")
         self.declare_parameter("map_path", "")
         self.declare_parameter("odom_topic", "/controller/odom")
+        # Linkhou /controller/odom: real +X (forward) arrives as +Y, real +Y
+        # (left) arrives as -X. -90 deg maps those axes back onto base_link.
+        # 0 leaves a correct odom (the simulator) unchanged.
+        self.declare_parameter("odom_axis_deg", 0.0)
         # Linkhou real names; empty string skips that camera / CameraInfo subscription.
         self.declare_parameter("front_image", "/driver/camera/camera_front/image/Data")
         self.declare_parameter("front_info", "")
@@ -252,9 +266,11 @@ class TileLocalize(Node):
         self.create_timer(2.0, self._check_publishers)
         self.create_timer(0.05, self._take_detection)
         self.create_timer(0.5, self._watch_detector)
+        axis = float(self.get_parameter("odom_axis_deg").value)
         self.get_logger().info(
             f"tag map {self.map.path.name}: {sum(1 for t in self.tags.values() if t['kind'] != 'pallet')} floor tags, "
-            f"{sum(1 for t in self.tags.values() if t['kind'] == 'pallet')} pallet tags; init={self.init_text}"
+            f"{sum(1 for t in self.tags.values() if t['kind'] == 'pallet')} pallet tags; init={self.init_text}; "
+            f"odom_axis_deg={axis:.1f}"
         )
 
     def _check_publishers(self):
@@ -351,20 +367,34 @@ class TileLocalize(Node):
             translation = transform.transform.translation
             self._tf_base = (translation.x, translation.y, _yaw_of(transform.transform.rotation))
 
-    def _on_odom(self, msg):
+    def _align_odom(self, msg):
+        """Return ``(x, y, yaw)`` and a body twist in the base_link axis convention."""
         p = msg.pose.pose
-        pose = (p.position.x, p.position.y, _yaw_of(p.orientation))
+        src = msg.twist.twist
+        axis = math.radians(float(self.get_parameter("odom_axis_deg").value))
+        x, y = _rotate_xy(p.position.x, p.position.y, axis)
+        pose = (x, y, _yaw_of(p.orientation))
+        if abs(axis) < 1.0e-9:
+            return pose, src
+        vx, vy = _rotate_xy(src.linear.x, src.linear.y, axis)
+        twist = Twist()
+        twist.linear.x, twist.linear.y, twist.linear.z = vx, vy, src.linear.z
+        twist.angular.x, twist.angular.y, twist.angular.z = src.angular.x, src.angular.y, src.angular.z
+        return pose, twist
+
+    def _on_odom(self, msg):
+        pose, twist = self._align_odom(msg)
         t = _stamp_seconds(msg.header.stamp)
         self.buffer.add(t, pose)
         if self.prev_odom_pose is not None:
             moved = math.hypot(pose[0] - self.prev_odom_pose[0], pose[1] - self.prev_odom_pose[1])
             self.filter.grow(moved, wrap(pose[2] - self.prev_odom_pose[2]))
         self.prev_odom_pose = pose
-        self.last_odom = (msg.header.stamp, pose, msg.twist.twist)
+        self.last_odom = (msg.header.stamp, pose, twist)
         if not self.filter.initialized and self.init_text != "tags":
             self._init_from_text(pose)
         if self.filter.initialized:
-            self._publish(msg.header.stamp, pose, msg.twist.twist)
+            self._publish(msg.header.stamp, pose, twist)
 
     def _init_from_text(self, odom_pose):
         try:

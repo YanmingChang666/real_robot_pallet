@@ -56,7 +56,7 @@ Visualization Manager:
         Durability Policy: Volatile
         Filter size: 10
         History Policy: Keep Last
-        Reliability Policy: Best Effort
+        Reliability Policy: Reliable
         Value: /driver/camera/camera_front/image/Data
       Value: true
     - Class: rviz_default_plugins/Image
@@ -71,7 +71,7 @@ Visualization Manager:
         Durability Policy: Volatile
         Filter size: 10
         History Policy: Keep Last
-        Reliability Policy: Best Effort
+        Reliability Policy: Reliable
         Value: /camera/camera/color/image_raw
       Value: false
     - Alpha: 1
@@ -103,7 +103,7 @@ Visualization Manager:
         Durability Policy: Volatile
         Filter size: 10
         History Policy: Keep Last
-        Reliability Policy: Best Effort
+        Reliability Policy: Reliable
         Value: /driver/lidar/point_cloud/Data
       Use Fixed Frame: true
       Use rainbow: true
@@ -137,7 +137,7 @@ Visualization Manager:
         Durability Policy: Volatile
         Filter size: 10
         History Policy: Keep Last
-        Reliability Policy: Best Effort
+        Reliability Policy: Reliable
         Value: /driver/lidar/lidar_front/point_cloud/Data
       Use Fixed Frame: true
       Use rainbow: true
@@ -171,7 +171,7 @@ Visualization Manager:
         Durability Policy: Volatile
         Filter size: 10
         History Policy: Keep Last
-        Reliability Policy: Best Effort
+        Reliability Policy: Reliable
         Value: /driver/lidar/lidar_back/point_cloud/Data
       Use Fixed Frame: true
       Use rainbow: true
@@ -205,7 +205,7 @@ Visualization Manager:
         Durability Policy: Volatile
         Filter size: 10
         History Policy: Keep Last
-        Reliability Policy: Best Effort
+        Reliability Policy: Reliable
         Value: /driver/camera/camera_front/point_cloud/Data
       Use Fixed Frame: true
       Use rainbow: true
