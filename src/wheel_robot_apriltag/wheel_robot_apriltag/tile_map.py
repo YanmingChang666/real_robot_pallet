@@ -182,6 +182,8 @@ class TileMap:
         self.wheel_contact = 0.05  # m, tire contact (any steer angle) around the wheel centre
         self.sheet_margin = 0.03  # m kept between that contact and a sheet edge
         self.avoid_sheets = True
+        # Metres-equivalent per metre driven with no floor tag in view (score); 0 turns it off.
+        self.blind_cost = 5.0
 
     # -- names ----------------------------------------------------------------------
 
@@ -399,6 +401,25 @@ class TileMap:
                 options.append(Plan([(travel, route(start, target, travel)[1:])], final))
             except NoRoute:
                 pass
+        # Also: drive on an axis heading, then yaw at an open spot near the goal.
+        # Driving backwards or sideways for metres leaves both cameras facing
+        # away from the floor tags (blind on odometry); facing the way of travel
+        # keeps tags in view. score() charges the blind metres.
+        # Only when every route above drives blind, so routes that keep tags in view stay as they were.
+        blind_everywhere = bool(options) and min(self.blind_metres(start, o) for o in options) > 0.2
+        if abs(wrap(goal_yaw - start[2])) > 1e-3 and not free_goal_yaw and self.blind_cost > 0 and blind_everywhere:
+            for travel in (0.0, math.pi / 2, math.pi, -math.pi / 2):
+                if not can_turn(start, start[2], travel) or abs(wrap(travel - goal_yaw)) < 1e-3:
+                    continue
+                for count, pivot in enumerate(self._pivots(target, target, travel, goal_yaw, hard, turn_margin)):
+                    if count >= 2:
+                        break
+                    try:
+                        first = route(start, pivot, travel)[1:]
+                        second = route(pivot, target, goal_yaw)[1:]
+                    except NoRoute:
+                        continue
+                    options.append(Plan([(travel, first), (goal_yaw, second)], goal_yaw, ["yaw near the goal"]))
         # Neither end has room to yaw (a corner tile, a park): yaw at the
         # nearest open spot on the way (fewest extra metres), then finish at the goal heading.
         if abs(wrap(goal_yaw - start[2])) > 1e-3 and not options:
@@ -421,7 +442,8 @@ class TileMap:
         return min(options, key=lambda p: self.score(start, p))
 
     def score(self, start, plan, turn_cost=0.15, paper_cost=10.0):
-        """Metres-equivalent: drive + 0.15 per radian turned + 10 per metre of wheel on paper."""
+        """Metres-equivalent: drive + 0.15 per radian turned + 10 per metre of wheel on paper
+        + ``blind_cost`` per metre driven with no floor tag in view of either camera."""
         length = _length([(start[0], start[1])] + plan.waypoints)
         turned = 0.0
         heading = start[2]
@@ -432,7 +454,84 @@ class TileMap:
         paper = 0.0
         if self.avoid_sheets and plan.exposure:
             paper = plan.exposure["metres"] + plan.exposure["turn_metres"]
-        return length + turn_cost * turned + paper_cost * paper
+        blind = self.blind_metres(start, plan) if self.blind_cost > 0 else 0.0
+        return length + turn_cost * turned + paper_cost * paper + self.blind_cost * blind
+
+    def tags_in_view(self, pose, max_distance=2.6, min_pixels=20.0, min_elevation_deg=15.0):
+        """Floor tags the head D435 (torso at zero) or the chassis front camera can read at ``pose``.
+
+        A geometric check with the map's camera poses and fields of view: tag
+        centre inside the image, at most ``max_distance`` away (the localizer's
+        max_tag_distance), seen at least ``min_elevation_deg`` above the floor
+        and at least ``min_pixels`` across.
+        """
+        x, y, yaw = pose
+        c, s = math.cos(yaw), math.sin(yaw)
+        seen = 0
+        for camera in self._view_cameras():
+            rotation = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ camera["R"]
+            position = np.array([x, y, 0.0]) + np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ camera["p"]
+            for centre, size in self._floor_tag_centres():
+                d = rotation.T @ (centre - position)
+                if d[2] <= 0.1:
+                    continue
+                distance = float(np.linalg.norm(d))
+                if distance > max_distance:
+                    continue
+                if abs(math.atan2(d[0], d[2])) > camera["half_h"] or abs(math.atan2(d[1], d[2])) > camera["half_v"]:
+                    continue
+                elevation = math.asin(min(1.0, position[2] / distance))
+                if math.degrees(elevation) < min_elevation_deg:
+                    continue
+                if size * camera["fx"] / distance * math.sqrt(math.sin(elevation)) < min_pixels:
+                    continue
+                seen += 1
+        return seen
+
+    def blind_metres(self, start, plan, step=0.1):
+        """Metres of ``plan`` driven with no floor tag in view (see ``tags_in_view``)."""
+        blind = 0.0
+        here = (start[0], start[1])
+        for yaw, points in plan.segments:
+            for point in points:
+                count = max(1, int(math.dist(here, point) / step))
+                for i in range(count):
+                    px = here[0] + (point[0] - here[0]) * i / count
+                    py = here[1] + (point[1] - here[1]) * i / count
+                    if self.tags_in_view((px, py, yaw)) == 0:
+                        blind += math.dist(here, point) / count
+                here = point
+        return blind
+
+    def _view_cameras(self):
+        if getattr(self, "_cameras_cache", None) is None:
+            cameras = []
+            for name in ("d435", "front_cam"):
+                camera = self.cameras.get(name)
+                if not camera:
+                    continue
+                w, qx, qy, qz = camera["quat_wxyz"]
+                rotation = np.array([
+                    [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * w), 2 * (qx * qz + qy * w)],
+                    [2 * (qx * qy + qz * w), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * w)],
+                    [2 * (qx * qz - qy * w), 2 * (qy * qz + qx * w), 1 - 2 * (qx * qx + qy * qy)],
+                ]) @ np.diag([1.0, -1.0, -1.0])  # USD camera -> optical (x right, y down, z ahead)
+                half_h = math.radians(float(camera["hfov_deg"])) / 2.0
+                vfov = camera.get("vfov_deg")
+                half_v = math.radians(float(vfov)) / 2.0 if vfov else half_h * float(camera["height"]) / float(camera["width"])
+                fx = float(camera["width"]) / 2.0 / math.tan(half_h)
+                cameras.append({"R": rotation, "p": np.asarray(camera["xyz"], float), "half_h": half_h,
+                                "half_v": half_v, "fx": fx})
+            self._cameras_cache = cameras
+        return self._cameras_cache
+
+    def _floor_tag_centres(self):
+        if getattr(self, "_floor_tags_cache", None) is None:
+            self._floor_tags_cache = [
+                (np.asarray(tag["center"], float), float(tag["size"]))
+                for tag in self.tags.values() if tag.get("kind") != "pallet"
+            ]
+        return self._floor_tags_cache
 
     def _pivots(self, start, target, yaw_a, yaw_b, hard, turn_margin, step=0.2):
         """Open spots to yaw in place, fewest extra metres first."""
