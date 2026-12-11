@@ -12,7 +12,10 @@ Revolute joints are radians. linear_Link is metres above lift_zero_mm.
 The lift's lowest stop is lift_min_m (0.02 m, as in the URDF): below it the
 column hits the frame. This bridge cannot stop the lift; it warns when the
 feedback is below that stop, which means the W1 lift limit is not set.
-Waist URDF axes point along -Y and -Z, so pitch_sign and yaw_sign default to -1.
+The waist pitch joint axis is (0, -1, 0). W1's positive tilt is a forward
+bend, and that already matches the URDF once the degrees are used as-is.
+pitch_sign therefore defaults to +1. yaw_sign stays -1 because the yaw axis
+is (0, 0, -1).
 """
 
 from __future__ import annotations
@@ -76,7 +79,7 @@ def _body_joints(body, pitch_sign, yaw_sign, lift_zero_mm):
     return joints
 
 
-def joints_from_w1(arm, body, pitch_sign=-1.0, yaw_sign=-1.0, lift_zero_mm=0.0):
+def joints_from_w1(arm, body, pitch_sign=1.0, yaw_sign=-1.0, lift_zero_mm=0.0):
     """Return (name, radians-or-metres) pairs for whichever feedback is valid."""
     joints = []
     if isinstance(arm, dict):
@@ -150,7 +153,7 @@ def bridge_main(args=None):
     node.declare_parameter("arm_topic", "/W1/arm/state")
     node.declare_parameter("body_topic", "/W1/body/state")
     node.declare_parameter("joint_states_topic", "/joint_states")
-    node.declare_parameter("pitch_sign", -1.0)
+    node.declare_parameter("pitch_sign", 1.0)
     node.declare_parameter("yaw_sign", -1.0)
     node.declare_parameter("lift_zero_mm", 0.0)
     node.declare_parameter("lift_min_m", LIFT_MIN_M)
