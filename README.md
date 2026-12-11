@@ -23,6 +23,7 @@ ROS 2 workspace for palletizing on a **Linkhou real robot + local NX (192.168.25
 - `ros-humble-rmw-cyclonedds-cpp`, `cv_bridge`, OpenCV, NumPy, AprilTag  
 - Local `/home/nvidia/cyclonedds.xml`, or the repo copy at `config/cyclonedds.xml`  
 - Arms, waist, and lift: the W1 drivers in `~/w1-deploy` are already publishing `/W1/arm/state` and `/W1/body/state`
+- **Arm joint limits: the vendor's `ccs_m6_40.MvKDCfg`** (J1/J3/J5 ±170°, J2 ±120°, J4 −145…+60°, J6 ±60°, J7 ±90°, 180 °/s, and |J7| + 1.025·|J6| ≤ 110.5°). The URDF, `wheel_robot_nav/arm_limits.py` and `stack_boxes` (IK filter) use them; `w1_joint_bridge` passes the controller's degrees through unchanged, so URDF joint values are the controller's J1..J7 in radians. MoveIt here uses `wheel_robot_moveit_config` from the simulation workspace: rebuild it there after a limit change.
 - **Lift lower limit in the W1 driver: 20 mm above the lift zero** (`height_mm >= lift_zero_mm + 20`). Lower, the column hits the frame. The URDF (`linear_Link` lower 0.02 m) and `wheel_robot_stack` (`LIFT_MIN`) already stop there, but only the W1 driver can stop the real lift. `w1_joint_bridge` warns if the measured lift goes below the stop.
 - End effector, on each wrist: arm flange (`tool0`) → 44 mm force/torque sensor (`urdf/torque_sensor/torque_sensor.urdf.xacro`) → four-cup vacuum gripper (`urdf/vacuum/vacuum_gripper.urdf.xacro`). Seal face 0.1858 m from the flange (`suction_tcp_L` / `suction_tcp_R`).
 
@@ -103,6 +104,12 @@ is exact at the waist pose used (also saved as `base_T_d435`); other waist poses
    - tags green when both cameras see them, orange when one does; rays pink (chassis camera) and yellow (D435).
    The full numbers (calibration, live `base_link → d435_optical`, tag distances) go to the terminal at every stop
    and to `/calib/accuracy`.
+
+**Calibrated with the embodiedStation tool instead?** Put `agv_camera_calib.json`, `head_camera_calib.json`
+and `stereo_camera_excalib.json` in `calib/` and run `python3 tools/import_stereo_calib.py --waist LIFT,PITCH,YAW`
+(waist joints when the stereo images were taken; default `0,0,0`). It writes `front_cam.yaml`, `d435_cam.yaml`
+and `d435_calib.json` (the D435 = the map's chassis camera pose × the stereo transform); `tile_nav_real.sh`,
+`calibrate_d435.sh watch` and `check` then use them. Confirm with `watch` before driving.
 
 **Every day** – `tools/start_tile_nav.sh`: park facing the wall 1.1–1.5 m away first. It runs
 `tools/calibrate_d435.sh check` (~30 s: both cameras must place the chassis within 10 mm / 0.3°), then starts

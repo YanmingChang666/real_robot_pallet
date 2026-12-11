@@ -38,6 +38,8 @@ else
     echo "NOTE: no calib/d435_calib.json: the head D435 uses the map's fixed pose (waist at zero)." >&2
 fi
 [ -f "$ROOT/calib/front_cam.yaml" ] && CALIB_ARGS+=(front_camera_yaml:="$ROOT/calib/front_cam.yaml")
+# D435 lens (tools/import_stereo_calib.py writes it from the embodiedStation calibration).
+[ -f "$ROOT/calib/d435_cam.yaml" ] && CALIB_ARGS+=(d435_camera_yaml:="$ROOT/calib/d435_cam.yaml")
 exec ros2 launch wheel_robot_apriltag tile_nav_real.launch.py \
     map_path:="$MAP" \
     "${CALIB_ARGS[@]}" \

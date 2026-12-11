@@ -188,7 +188,8 @@ class TileLocalize(Node):
                 from wheel_robot_apriltag.d435_calib_node import load_camera_yaml
 
                 K, D, width, height = load_camera_yaml(path)
-                self.views[name].update({"K": K, "D": D, "from_yaml": True, "from_info": True, "size": (width, height)})
+                self.views[name].update({"K": K, "D": D, "from_yaml": True, "from_info": True, "size": (width, height),
+                                         "yaml_K": K, "yaml_size": (width, height)})
                 self.get_logger().info(f"{name}: lens calibration from {path} ({width}x{height})")
         self.mount = None
         self.joints = JointBuffer(seconds=3.0)
@@ -451,7 +452,17 @@ class TileLocalize(Node):
         height, width = gray.shape[:2]
         if view["size"] != (width, height):
             view["size"] = (width, height)
-            if not view["from_info"]:
+            if view.get("yaml_size") and view["yaml_size"] != (width, height):
+                # A lens file for another resolution: right only if the stream is a plain
+                # resize of the calibrated image (no crop), so say so loudly.
+                sx, sy = width / view["yaml_size"][0], height / view["yaml_size"][1]
+                view["K"] = np.diag([sx, sy, 1.0]) @ view["yaml_K"]
+                self.get_logger().warn(
+                    f"{name}: images are {width}x{height} but the lens file is "
+                    f"{view['yaml_size'][0]}x{view['yaml_size'][1]}: K scaled by ({sx:.3f}, {sy:.3f}). "
+                    "Recalibrate the lens at this resolution if the stream is cropped."
+                )
+            elif not view["from_info"]:
                 camera = dict(view["map_camera"])
                 camera["width"], camera["height"] = float(width), float(height)
                 view["K"] = default_intrinsics(camera)

@@ -272,10 +272,10 @@
     <axis
       xyz="0 1 0" />
     <limit
-      lower="-3.11"
-      upper="3.11"
+      lower="-2.9670"
+      upper="2.9670"
       effort="108"
-      velocity="3.1416" />
+      velocity="3.1415" />
   </joint>
   <link
      name="Link2_L">
@@ -330,10 +330,10 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-2.09"
-      upper="2.09"
+      lower="-2.0943"
+      upper="2.0943"
       effort="108"
-      velocity="3.1416" />
+      velocity="3.1415" />
   </joint>
   <link
       name="Link3_L">
@@ -388,10 +388,10 @@
     <axis
       xyz="0 1 0" />
     <limit
-      lower="-3.11"
-      upper="3.11"
+      lower="-2.9670"
+      upper="2.9670"
       effort="66"
-      velocity="3.1416" />
+      velocity="3.1415" />
   </joint>
   <link
     name="Link4_L">
@@ -446,10 +446,10 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-2.53"
-      upper="1.05"
+      lower="-2.5307"
+      upper="1.0471"
       effort="66"
-      velocity="3.1416" />
+      velocity="3.1415" />
   </joint>
   <link
     name="Link5_L">
@@ -504,10 +504,10 @@
     <axis
       xyz="0 1 0" />
     <limit
-      lower="-3.11"
-      upper="3.11"
+      lower="-2.9670"
+      upper="2.9670"
       effort="18"
-      velocity="3.1416" />
+      velocity="3.1415" />
   </joint>
   <link
     name="Link6_L">
@@ -562,10 +562,10 @@
     <axis
       xyz="0 0 1" />
     <limit
-      lower="-1.05"
-      upper="1.05"
+      lower="-1.0471"
+      upper="1.0471"
       effort="18"
-      velocity="3.1416" />
+      velocity="3.1415" />
   </joint>
   <link
     name="Link7_L">
@@ -620,10 +620,10 @@
     <axis
       xyz="1 0 0" />
     <limit
-      lower="-1.57"
-      upper="1.57"
+      lower="-1.5707"
+      upper="1.5707"
       effort="18"
-      velocity="3.46" />
+      velocity="3.1415" />
   </joint>
   <link
     name="Link1_R">
@@ -678,10 +678,10 @@
     <axis
       xyz="0 -1 0" />
     <limit
-      lower="-3.11"
-      upper="3.11"
+      lower="-2.9670"
+      upper="2.9670"
       effort="108"
-      velocity="3.1416" />
+      velocity="3.1415" />
   </joint>
   <link
     name="Link2_R">
@@ -736,10 +736,10 @@
     <axis
       xyz="0 0 -1" />
     <limit
-      lower="-2.09"
-      upper="2.09"
+      lower="-2.0943"
+      upper="2.0943"
       effort="108"
-      velocity="3.1416" />
+      velocity="3.1415" />
   </joint>
   <link
     name="Link3_R">
@@ -794,10 +794,10 @@
     <axis
       xyz="0 -1 0" />
     <limit
-      lower="-3.11"
-      upper="3.11"
+      lower="-2.9670"
+      upper="2.9670"
       effort="66"
-      velocity="3.1416" />
+      velocity="3.1415" />
   </joint>
   <link
     name="Link4_R">
@@ -852,10 +852,10 @@
     <axis
       xyz="0 0 -1" />
     <limit
-      lower="-2.53"
-      upper="1.05"
+      lower="-2.5307"
+      upper="1.0471"
       effort="66"
-      velocity="3.1416" />
+      velocity="3.1415" />
   </joint>
   <link
     name="Link5_R">
@@ -910,10 +910,10 @@
     <axis
       xyz="0 -1 0" />
     <limit
-      lower="-3.11"
-      upper="3.11"
+      lower="-2.9670"
+      upper="2.9670"
       effort="18"
-      velocity="3.1416" />
+      velocity="3.1415" />
   </joint>
   <link
     name="Link6_R">
@@ -968,10 +968,10 @@
     <axis
       xyz="0 0 -1" />
     <limit
-      lower="-1.05"
-      upper="1.05"
+      lower="-1.0471"
+      upper="1.0471"
       effort="18"
-      velocity="3.1416" />
+      velocity="3.1415" />
   </joint>
   <link
     name="Link7_R">
@@ -1027,10 +1027,10 @@
     <axis
       xyz="1 0 0" />
     <limit
-      lower="-1.57"
-      upper="1.57"
+      lower="-1.5707"
+      upper="1.5707"
       effort="18"
-      velocity="3.1416" />
+      velocity="3.1415" />
   </joint>
   <link
     name="wheel_turn_1_Link">

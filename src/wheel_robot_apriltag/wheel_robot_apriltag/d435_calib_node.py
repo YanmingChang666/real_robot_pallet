@@ -136,6 +136,12 @@ class CameraSource:
             self.source = "camera_info"
 
     def on_image_size(self, width, height):
+        if self.source and self.source.startswith("yaml") and (width, height) != (self.width, self.height):
+            sx, sy = width / self.width, height / self.height
+            self.K = np.diag([sx, sy, 1.0]) @ self.K
+            self.width, self.height = width, height
+            self.source += f" scaled x({sx:.3f}, {sy:.3f}) to {width}x{height}: lens file is for another resolution"
+            return
         if self.source is None or self.source.startswith("map"):
             camera = dict(self.map_camera, width=float(width), height=float(height))
             self.K, self.D = default_intrinsics(camera), np.zeros(5)
@@ -349,7 +355,7 @@ class D435CalibNode(Node):
         if bool(self.get_parameter("flip_vertical").value):
             gray = np.ascontiguousarray(gray[::-1])
         cam = self.cams[name]
-        if cam.K is None or (cam.source or "").startswith("map"):
+        if cam.K is None or (cam.source or "").startswith(("map", "yaml")):
             cam.on_image_size(gray.shape[1], gray.shape[0])
         found = {tag: corners for tag, corners in self.detector.detect(gray) if tag in self.ids}
         self.image_counts[name] += 1

@@ -49,6 +49,7 @@ from nav_msgs.msg import Odometry, Path
 from rclpy.node import Node
 from sensor_msgs.msg import JointState, MultiDOFJointState
 from tf2_ros import TransformBroadcaster
+from wheel_robot_nav.arm_limits import arm_limits, within as arm_within
 from wheel_robot_nav.kinematics import MODULES, steer_error, twist_to_wheels
 from shape_msgs.msg import SolidPrimitive
 from std_msgs.msg import Bool, Int32, String
@@ -101,16 +102,9 @@ GRIPPER_LINKS = [
     "vacuum_gripper_R",
     "suction_tcp_R",
 ]
-ARM_LIMITS = {
-    "Link1_L_joint": (-3.11, 3.11),
-    "Link2_L_joint": (-2.09, 2.09),
-    "Link3_L_joint": (-3.11, 3.11),
-    "Link4_L_joint": (-2.53, 1.05),
-    "Link5_L_joint": (-3.11, 3.11),
-    "Link6_L_joint": (-1.05, 1.05),
-    "Link7_L_joint": (-1.57, 1.57),
-}
-ARM_LIMITS_R = {name.replace("_L_", "_R_"): bounds for name, bounds in ARM_LIMITS.items()}
+# Vendor limits (ccs_m6_40.MvKDCfg); J6/J7 also limit each other, see arm_limits.
+ARM_LIMITS = arm_limits("L")
+ARM_LIMITS_R = arm_limits("R")
 # Downward cup, elbow on the arm's own side. Joints 1, 3, 5 and 7 flip
 # sign on the right; 2, 4 and 6 keep the same number because those axes
 # already point the opposite way.
@@ -3324,7 +3318,7 @@ class StackBoxes(CenterPlacementMixin, Node):
                 for value in self._candidate_lifts(z):
                     if all(abs(value - other) > 0.03 for other in lifts):
                         lifts.append(value)
-        rejected = {"ik": 0, "collision": 0, "fk": 0, "joint_delta": 0}
+        rejected = {"ik": 0, "collision": 0, "fk": 0, "vendor": 0, "joint_delta": 0}
         for lift_index, lift in enumerate(lifts):
             arm_seeds = seeds if lift_index == 0 else seeds[:3]
             best = None
@@ -3365,6 +3359,11 @@ class StackBoxes(CenterPlacementMixin, Node):
                 if any(name not in positions for name in self._arm().limits):
                     continue
                 solution = {name: float(positions[name]) for name in self._arm().limits}
+                # KDL keeps each joint inside the URDF range; the controller also
+                # rejects the J6/J7 self-interference corner, which URDF cannot hold.
+                if not arm_within(solution):
+                    rejected["vendor"] += 1
+                    continue
                 solution["linear_Link"] = float(lift)
                 solution["waist_pitch_Link"] = float(self.waist_pitch)
                 solution["waist_yaw_Link"] = float(self.waist_yaw)

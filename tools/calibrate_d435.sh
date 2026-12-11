@@ -61,8 +61,9 @@ if [ "$MODE" = "lens" ]; then
 fi
 
 LENS=()
+[ -f "$CALIB/d435_cam.yaml" ] && LENS+=(-p d435_camera_yaml:="$CALIB/d435_cam.yaml")
 if [ -f "$CALIB/front_cam.yaml" ]; then
-    LENS=(-p front_camera_yaml:="$CALIB/front_cam.yaml")
+    LENS+=(-p front_camera_yaml:="$CALIB/front_cam.yaml")
 else
     echo "WARNING: no $CALIB/front_cam.yaml: the chassis camera lens is uncalibrated (map default)." >&2
     echo "         Distances it measures may be off by a few percent. Run: tools/calibrate_d435.sh lens" >&2
