@@ -1,0 +1,16 @@
+{
+  "_comment": [
+    "Tags on fixed objects that the chassis camera sees at a stop (apriltag_stop_localize).",
+    "Copy to calib/stop_tags.json, MEASURE every value on the real cell, then pass",
+    "-p stop_tags_file:=$PWD/calib/stop_tags.json. World frame = the tile map's (pallet centre = origin).",
+    "size: outer black square (m). quiet_zone: white margin outside it (m).",
+    "right / up: image right / image up as the camera faces the printed tag (unit vectors).",
+    "Values below: tag 131, 160 mm, on the stand's front face (x = 0.6 m in the 1x1 map),",
+    "centred on the pickup line y = -1.6 and at the chassis camera height (base_z 0.05 + 0.159 = 0.209 m),",
+    "where the camera sees most of it from the pickup stop. A 100 mm tag there fits whole in the image."
+  ],
+  "stop_tags": [
+    {"id": 131, "size": 0.16, "quiet_zone": 0.02, "center": [0.5995, -1.6, 0.209],
+     "right": [0.0, -1.0, 0.0], "up": [0.0, 0.0, 1.0], "note": "stand front face, middle of the blue container"}
+  ]
+}

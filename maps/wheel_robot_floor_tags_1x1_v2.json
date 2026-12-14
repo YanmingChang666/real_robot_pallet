@@ -56,10 +56,10 @@
         -0.5
       ],
       "usd_axes": "USD camera: looks along -Z, image up +Y; optical frame = rotate 180 deg about X",
-      "width": 1280,
-      "height": 720,
-      "hfov_deg": 80.5,
-      "vfov_deg": 55.2,
+      "width": 640,
+      "height": 400,
+      "hfov_deg": 63.31,
+      "vfov_deg": 42.13,
       "topic": "driver/camera/front_cam/image/Data",
       "info_topic": "driver/camera/front_cam/camera_info"
     },

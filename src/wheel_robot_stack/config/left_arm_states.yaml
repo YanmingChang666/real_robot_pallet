@@ -1,0 +1,125 @@
+# Left-arm palletizing states for the left_arm_states tool, in cycle order.
+#
+# Names match the arm machine in wheel_robot_stack/process_states.py.
+# Calibrated in Isaac Sim on wheel_robot_floor_tags_1*1.usda (world frame):
+#   pick:  robot at its start pose (0.054, -1.6), yaw 0; box_10 on the stand,
+#          top z 0.560. Lift 0.189 m, waist -0.40 rad (0.249 m once lifted).
+#          The seal stops 13 mm above the carton (sealing): Isaac's surface
+#          gripper grips up to ~13 mm away, and the lift sags 2-10 mm, so
+#          this lands 3-5 mm above the top with no press. A real cup needs
+#          contact: re-teach aligning_contact/sealing on the hardware.
+#   place: robot parked at (0.211, -0.98), yaw +90 deg, i.e. 7 cm closer to
+#          the stack than the old centre park (0.0515, -1.05), which cannot
+#          reach the centre slot with the 0.186 m sensor+gripper tool. The
+#          front of the chassis is ~1 cm from the ring cartons there.
+#          Centre slot (0.0015, 0) on the 0.18 m riser: lift 0.10 m, waist
+#          -1.25 rad; settling holds the carton 8 mm above the riser (sag
+#          leaves ~3 mm), then it drops. Verified: lands within 10 mm of the
+#          slot centre, level, ring cartons untouched.
+# base: where the chassis must stand for that state (tile-map stop or x,y,yaw_deg).
+#   left_arm_states checks it before moving the arm and, when tile_nav runs
+#   (tools/tile_nav.sh), drives there; otherwise it refuses to move the arm.
+# Cup turned +30 deg about the vertical in every pick/place state.
+# Every state is inside the vendor arm limits (ccs_m6_40.MvKDCfg, see
+# wheel_robot_nav/arm_limits.py) with 3 deg to spare, including the J6/J7 rule
+# |J7| + 1.025|J6| <= 110.5 deg.
+#
+# joints: linear_Link (m), waist_pitch_Link, waist_yaw_Link,
+#         Link1_L_joint .. Link7_L_joint (rad).
+# suction: on | off   switch left_suction_cmd after the move (optional).
+# A state with the same joints as the one before it only switches suction or
+# marks a step; the tool does not plan a motion for it.
+#
+# Re-teach any state from Isaac: go near it, jog in RViz, then "r <name>" and
+# "w" in the tool to write the measured joints back to this file.
+
+joint_names: [linear_Link, waist_pitch_Link, waist_yaw_Link, Link1_L_joint, Link2_L_joint, Link3_L_joint, Link4_L_joint, Link5_L_joint, Link6_L_joint, Link7_L_joint]
+
+states:
+  - name: stowed
+    description: "tucked beside the body, cup empty, lift on its 20 mm stop"
+    joints: [0.0200, 0.0000, 0.0000, 1.1900, 1.0460, -0.3190, -2.3380, 0.4440, -0.5980, -0.2990]
+    suction: off
+
+  - name: approaching_pickup
+    description: "lift to the pick height (0.189 m); arm still tucked"
+    joints: [0.1890, 0.0000, 0.0000, 1.1900, 1.0460, -0.3190, -2.3380, 0.4440, -0.5980, -0.2990]
+
+  - name: leaning_for_pick
+    description: "waist leans -0.40 rad; cup 18 cm above the carton, turned +30 deg about its axis"
+    joints: [0.1890, -0.4000, 0.0000, -0.6590, -1.6011, 0.8133, -1.0889, -1.8136, 0.9896, -0.3887]
+    base: "pickup"
+
+  - name: descending_to_box
+    description: "cup 5 cm above the carton top"
+    joints: [0.1890, -0.4000, 0.0000, -0.3219, -1.7513, 1.0049, -0.7598, -1.8163, 0.8126, -0.4129]
+    base: "pickup"
+
+  - name: aligning_contact
+    description: "cup 13 mm above the carton top (lands 3-11 mm above): close enough for the gripper, no pressing"
+    joints: [0.1890, -0.4000, 0.0000, -0.1787, -1.8053, 1.0646, -0.5669, -1.7708, 0.7850, -0.4877]
+    base: "pickup"
+
+  - name: sealing
+    description: "vacuum on, wait for the grip signal"
+    joints: [0.1890, -0.4000, 0.0000, -0.1787, -1.8053, 1.0646, -0.5669, -1.7708, 0.7850, -0.4877]
+    base: "pickup"
+    suction: on
+
+  - name: verifying_lift_off
+    description: "lift +6 cm to see the carton leave the stand"
+    joints: [0.2490, -0.4000, 0.0000, -0.1787, -1.8053, 1.0646, -0.5669, -1.7708, 0.7850, -0.4877]
+    base: "pickup"
+
+  - name: attaching
+    description: "carton attached to the tool in the planning scene (no motion)"
+    joints: [0.2490, -0.4000, 0.0000, -0.1787, -1.8053, 1.0646, -0.5669, -1.7708, 0.7850, -0.4877]
+    base: "pickup"
+
+  - name: lifting_clear
+    description: "cup 20 cm above the grasp"
+    joints: [0.2490, -0.4000, 0.0000, -0.6490, -1.7086, 1.0079, -1.0414, -1.9565, 0.8569, -0.4139]
+    base: "pickup"
+
+  - name: retracting
+    description: "waist upright, carton moved outboard beside the waist"
+    joints: [0.2490, 0.0000, 0.0000, 2.3400, 0.8280, -1.5960, -2.0130, -2.6140, 0.4560, 0.3480]
+    base: "pickup"
+
+  - name: raising_to_travel
+    description: "carton pulled back to the tuck and raised to travel height"
+    joints: [0.2650, 0.0000, 0.0000, 1.7070, 0.7610, -0.4430, -2.2400, -1.8630, 0.2060, -0.0400]
+
+  - name: carrying
+    description: "carton held at travel height while the chassis drives"
+    joints: [0.2650, 0.0000, 0.0000, 1.7070, 0.7610, -0.4430, -2.2400, -1.8630, 0.2060, -0.0400]
+
+  - name: leaning_to_place
+    description: "at the place park: waist -1.25 rad, carton 18 cm above the centre slot, clear of the ring cartons"
+    joints: [0.1000, -1.2500, 0.0000, 1.6944, 1.1599, -2.4036, -1.0443, -0.2377, -0.5448, -1.0419]
+    base: "0.211,-0.98,90"
+
+  - name: settling
+    description: "carton 8 mm above the riser in the centre hole (lift sag lands it 2-5 mm above), waist -1.25 rad"
+    joints: [0.1000, -1.2500, 0.0000, 2.1296, 1.4323, -2.1722, -0.4976, -0.2448, -0.6600, -0.7128]
+    base: "0.211,-0.98,90"
+
+  - name: releasing
+    description: "vacuum off, the carton drops the last few mm onto the riser"
+    joints: [0.1000, -1.2500, 0.0000, 2.1296, 1.4323, -2.1722, -0.4976, -0.2448, -0.6600, -0.7128]
+    base: "0.211,-0.98,90"
+    suction: off
+
+  - name: detaching
+    description: "carton becomes a placed object in the planning scene (no motion)"
+    joints: [0.1000, -1.2500, 0.0000, 2.1296, 1.4323, -2.1722, -0.4976, -0.2448, -0.6600, -0.7128]
+    base: "0.211,-0.98,90"
+
+  - name: retreating
+    description: "cup back up 18 cm above the placed carton"
+    joints: [0.1000, -1.2500, 0.0000, 1.6944, 1.1599, -2.4036, -1.0443, -0.2377, -0.5448, -1.0419]
+    base: "0.211,-0.98,90"
+
+  - name: standing_upright
+    description: "waist upright, arm back to the tuck (= stowed)"
+    joints: [0.0200, 0.0000, 0.0000, 1.1900, 1.0460, -0.3190, -2.3380, 0.4440, -0.5980, -0.2990]

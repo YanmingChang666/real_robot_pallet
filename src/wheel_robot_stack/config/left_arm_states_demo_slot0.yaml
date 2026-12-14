@@ -1,0 +1,122 @@
+# Left-arm palletizing states for the left_arm_states tool, in cycle order.
+#
+# Names match the arm machine in wheel_robot_stack/process_states.py.
+# Written by: ros2 run wheel_robot_stack left_arm_states_from_plan (slot 0)
+# from layer_plan.yaml: carry pose, pick and place hovers of first_row_plan.
+#   pick:  chassis at the 'pickup' stop (0.054, -1.6, 0.0 deg); carton on the stand,
+#          top z 0.560, cup yaw -180 deg.
+#   place: chassis at 'park_west_1' (-1.075, 0.37, 0.0 deg); slot 0 at
+#          (-0.4800, 0.3700) on the 0.18 m riser, cup yaw 90 deg
+#          (the carton turns a quarter turn: 400 mm along X on the stand, 300 mm in the row).
+# The cup points straight down in every state except stowed / standing_upright.
+# Consecutive pick and place states are joined by checked cup-down walks:
+# vertical moves for the last 0.15 m, torso still on the column, vendor
+# limits and the J6/J7 rule kept (worst margin 11.2 deg, see first_row_plan.margin),
+# no collision with the chassis at its stop.
+# aligning_contact stops 15 mm above the carton top + grip gap: where first_row's
+# vacuum holds in Isaac (surface gripper range, lift sag). A real cup needs contact:
+# re-teach aligning_contact / sealing on the hardware.
+# base: where the chassis must stand for that state (tile-map stop or x,y,yaw_deg).
+#   left_arm_states checks it before moving the arm and, when tile_nav runs
+#   (tools/tile_nav.sh), drives there; otherwise it refuses to move the arm.
+#
+# joints: linear_Link (m), waist_pitch_Link, waist_yaw_Link,
+#         Link1_L_joint .. Link7_L_joint (rad).
+# suction: on | off   switch left_suction_cmd after the move (optional).
+# A state with the same joints as the one before it only switches suction or
+# marks a step; the tool does not plan a motion for it.
+#
+# Re-teach any state from Isaac: go near it, jog in RViz, then "r <name>" and
+# "w" in the tool to write the measured joints back to this file.
+
+joint_names: [linear_Link, waist_pitch_Link, waist_yaw_Link, Link1_L_joint, Link2_L_joint, Link3_L_joint, Link4_L_joint, Link5_L_joint, Link6_L_joint, Link7_L_joint]
+
+states:
+  - name: stowed
+    description: "tucked beside the body, cup empty, lift on its 20 mm stop"
+    joints: [0.020, 0.000, 0.000, +1.190, +1.046, -0.319, -2.338, +0.444, -0.598, -0.299]
+    suction: off
+
+  - name: approaching_pickup
+    description: "carry pose, cup straight down and empty, above the front of the chassis"
+    joints: [0.400, -0.400, 0.000, +0.483, -1.565, +1.157, -1.598, +1.765, -0.619, -0.810]
+    base: "pickup"
+
+  - name: leaning_for_pick
+    description: "cup 15 cm above the contact height over the stand carton (cup yaw -180 deg)"
+    joints: [0.150, -0.400, 0.000, -0.563, -1.474, +0.525, -1.128, -0.111, -0.610, -1.108]
+    base: "pickup"
+
+  - name: descending_to_box
+    description: "straight down: cup 5 cm above the carton top"
+    joints: [0.150, -0.400, 0.000, -0.327, -1.569, +0.609, -0.927, +0.076, -0.608, -0.917]
+    base: "pickup"
+
+  - name: aligning_contact
+    description: "straight down: cup 15 mm above the carton top (Isaac's gripper holds there; no pressing)"
+    joints: [0.150, -0.400, 0.000, -0.232, -1.620, +0.638, -0.802, +0.134, -0.630, -0.850]
+    base: "pickup"
+
+  - name: sealing
+    description: "vacuum on, wait for the grip signal"
+    joints: [0.150, -0.400, 0.000, -0.232, -1.620, +0.638, -0.802, +0.134, -0.630, -0.850]
+    suction: on
+    base: "pickup"
+
+  - name: verifying_lift_off
+    description: "straight up 3 cm: the carton must leave the stand"
+    joints: [0.150, -0.400, 0.000, -0.308, -1.579, +0.615, -0.904, +0.089, -0.611, -0.903]
+    base: "pickup"
+
+  - name: attaching
+    description: "carton attached to the tool in the planning scene (no motion)"
+    joints: [0.150, -0.400, 0.000, -0.308, -1.579, +0.615, -0.904, +0.089, -0.611, -0.903]
+    base: "pickup"
+
+  - name: lifting_clear
+    description: "straight up to the pick hover (15 cm)"
+    joints: [0.150, -0.400, 0.000, -0.564, -1.476, +0.528, -1.128, -0.113, -0.611, -1.106]
+    base: "pickup"
+
+  - name: retracting
+    description: "cup-down walk back to the carry pose with the carton"
+    joints: [0.400, -0.400, 0.000, +0.483, -1.565, +1.157, -1.598, +1.765, -0.619, -0.810]
+    base: "pickup"
+
+  - name: raising_to_travel
+    description: "carry pose: travel height reached (no motion)"
+    joints: [0.400, -0.400, 0.000, +0.483, -1.565, +1.157, -1.598, +1.765, -0.619, -0.810]
+
+  - name: carrying
+    description: "carton held in the carry pose while the chassis drives"
+    joints: [0.400, -0.400, 0.000, +0.483, -1.565, +1.157, -1.598, +1.765, -0.619, -0.810]
+
+  - name: leaning_to_place
+    description: "at park_west_1: carton 15 cm above slot 0 (cup yaw 90 deg)"
+    joints: [0.020, -0.400, 0.000, -0.501, -1.576, +0.885, -1.571, +1.572, -0.686, +0.103]
+    base: "park_west_1"
+
+  - name: settling
+    description: "straight down: carton 8 mm above the riser over the slot"
+    joints: [0.020, -0.400, 0.000, -0.049, -1.731, +1.043, -1.025, +1.720, -0.533, +0.195]
+    base: "park_west_1"
+
+  - name: releasing
+    description: "vacuum off, the carton drops the last few mm"
+    joints: [0.020, -0.400, 0.000, -0.049, -1.731, +1.043, -1.025, +1.720, -0.533, +0.195]
+    suction: off
+    base: "park_west_1"
+
+  - name: detaching
+    description: "carton becomes a placed object in the planning scene (no motion)"
+    joints: [0.020, -0.400, 0.000, -0.049, -1.731, +1.043, -1.025, +1.720, -0.533, +0.195]
+    base: "park_west_1"
+
+  - name: retreating
+    description: "straight up 15 cm above the placed carton"
+    joints: [0.020, -0.400, 0.000, -0.497, -1.572, +0.880, -1.570, +1.578, -0.692, +0.104]
+    base: "park_west_1"
+
+  - name: standing_upright
+    description: "arm back to the tuck (= stowed)"
+    joints: [0.020, 0.000, 0.000, +1.190, +1.046, -0.319, -2.338, +0.444, -0.598, -0.299]
