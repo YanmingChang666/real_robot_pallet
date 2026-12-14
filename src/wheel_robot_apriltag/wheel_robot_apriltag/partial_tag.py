@@ -20,9 +20,12 @@ basin. Visible cells of a tag cut by the border count as much as those of a
 complete one, which "completes" the tag from its known layout.
 
 A tag the detector does find gives the starting pose (planar PnP).
+``solve_cameras`` scores several views (chassis front + head D435) for one pose.
 
     aligner = StopAligner(K, D, (width, height), base_T_camera, tags)
     result = aligner.solve(gray, prior=(x, y, yaw))
+    result = solve_cameras([CameraView(front, gray_f, det_f, "front"),
+                            CameraView(d435, gray_d, det_d, "d435")], prior)
     result.pose, result.score, result.sigma, result.tags
 
 Notes on what one camera can and cannot tell:
@@ -178,6 +181,7 @@ class TagScore:
     visible: float  # share of the black square inside the image
     ncc: float
     samples: int
+    camera: str = ""
 
 
 @dataclass
@@ -298,87 +302,7 @@ class StopAligner:
         (distorted) image; a whole tag gives the starting pose. ``yaw_prior``:
         (yaw, sigma) from another source, to pin the yaw / sideways trade-off.
         """
-        prior = tuple(float(v) for v in prior)
-        if detections:
-            seeded = self._seed_from_detections(detections, prior, search)
-            if seeded is not None:
-                result = self._solve_from(gray, prior, seeded, search, yaw_prior)
-                if result.ok:
-                    return result
-        return self._solve_from(gray, prior, prior, search, yaw_prior)
-
-    def _solve_from(self, gray, prior, start, search, yaw_prior):
-        templates = [t for t, _v in self.expected(start)] or [t for t, _v in self.expected(prior)]
-        if not templates:
-            return StopResult(False, start, -1.0, why="no known tag is expected in view at this stop")
-        undistorted = self.undistort(gray)
-        # blur levels in cells -> pixels at the expected distance of the nearest tag
-        cell_px = self._cell_pixels(start, templates)
-        images = {}
-        for sigma in (0.5, 0.25, 0.12):
-            images[sigma] = cv2.GaussianBlur(undistorted, (0, 0), max(0.6, sigma * cell_px))
-
-        # Search in pivot coordinates: (a, b) moves base_link in its own frame, c turns the
-        # chassis about the centre of the visible tag area. Turning about the tag barely
-        # moves it in the image, so in x / y / yaw that valley is diagonal and an axis
-        # search stalls on it; here it is one axis, and the perspective cue fixes c.
-        pivot = self._pivot(start, templates)
-        to_pose = self._pivot_frame(start, pivot)
-        noise = NOISE
-        _s, start_details = self._score(start, images, 0.12, templates)
-        n_ref = max(1, sum(d.samples for d in start_details if d.ncc > -1.0))  # fixed: no reward for showing more
-
-        def outside(pose):
-            return (abs(pose[0] - prior[0]) > search[0] * 1.25 or abs(pose[1] - prior[1]) > search[1] * 1.25
-                    or abs(_wrap(pose[2] - prior[2])) > search[2] * 1.25)
-
-        def cost(params, sigma):
-            pose = to_pose(params)
-            if outside(pose):  # the stop cannot be that far off: a look-alike of the pattern
-                return -math.inf
-            score, _details = self._score(pose, images, sigma, templates)
-            value = score * n_ref / noise
-            if yaw_prior is not None:
-                value -= 0.5 * (_wrap(pose[2] - yaw_prior[0]) / yaw_prior[1]) ** 2
-            return value
-
-        # 1. grid around the start (coarse blur, wide basin); a detected tag narrows it
-        span = search if start == prior else (0.012, 0.012, math.radians(1.5))
-        best = (cost((0.0, 0.0, 0.0), 0.5), (0.0, 0.0, 0.0))
-        grid = [np.linspace(-span[k], span[k], 9) for k in range(3)]
-        for a in grid[0]:
-            for b in grid[1]:
-                for c in grid[2]:
-                    value = cost((a, b, c), 0.5)
-                    if value > best[0]:
-                        best = (value, (a, b, c))
-        params = best[1]
-        # 2. local pattern search, blur and step shrinking together
-        for sigma in (0.5, 0.25, 0.12):
-            step = [span[0] / 8.0, span[1] / 8.0, span[2] / 8.0]
-            current = cost(params, sigma)
-            while step[0] > 1e-4 or step[2] > math.radians(0.01):
-                improved = False
-                for k in range(3):
-                    for sign in (1.0, -1.0):
-                        trial = list(params)
-                        trial[k] += sign * step[k]
-                        value = cost(tuple(trial), sigma)
-                        if value > current:
-                            params, current, improved = tuple(trial), value, True
-                if not improved:
-                    step = [v * 0.5 for v in step]
-        pose = to_pose(params)
-        score, details = self._score(pose, images, 0.12, templates)
-        sigma = self._sigma(params, to_pose, images, templates, noise, yaw_prior, n_ref)
-        used = [d for d in details if d.ncc > -1.0]
-        if not used:
-            return StopResult(False, pose, score, sigma, details, "the tags fell out of the image")
-        if score < self.min_ncc:
-            return StopResult(False, pose, score, sigma, details, f"pattern match {score:.2f} < {self.min_ncc}")
-        if outside(pose):
-            return StopResult(False, pose, score, sigma, details, "best match is outside the search window")
-        return StopResult(True, (pose[0], pose[1], _wrap(pose[2])), score, sigma, details)
+        return solve_cameras([CameraView(self, gray, detections, "")], prior, search=search, yaw_prior=yaw_prior)
 
     def _pivot(self, pose, templates):
         """World (x, y) of the centre of the tag area expected in the image."""
@@ -477,3 +401,121 @@ class StopAligner:
             if best is None or sum(off[:2]) < best[0]:
                 best = (sum(off[:2]), pose)
         return None if best is None else best[1]
+
+
+@dataclass
+class CameraView:
+    """One camera's image for ``solve_cameras`` (chassis front, head D435, ...)."""
+
+    aligner: StopAligner
+    gray: object
+    detections: object = None
+    name: str = ""
+
+
+def solve_cameras(views, prior, search=(0.04, 0.04, math.radians(4.0)), yaw_prior=None):
+    """Same search as ``StopAligner.solve``, scoring every camera that sees a map tag.
+
+    A tag cut in the chassis camera can still pin the pose if the D435 sees
+    floor tags (or more of the same tag). Sample-weighted NCC is summed.
+    """
+    prior = tuple(float(v) for v in prior)
+    views = [v for v in views if v is not None and v.gray is not None]
+    if not views:
+        return StopResult(False, prior, -1.0, why="no camera image")
+    seeded = None
+    for view in views:
+        if view.detections:
+            seeded = view.aligner._seed_from_detections(view.detections, prior, search)
+            if seeded is not None:
+                break
+    if seeded is not None:
+        result = _solve_cameras_from(views, prior, seeded, search, yaw_prior)
+        if result.ok:
+            return result
+    return _solve_cameras_from(views, prior, prior, search, yaw_prior)
+
+
+def _prepare_view(view, start, prior):
+    templates = [t for t, _v in view.aligner.expected(start)] or [t for t, _v in view.aligner.expected(prior)]
+    if not templates:
+        return None
+    undistorted = view.aligner.undistort(view.gray)
+    cell_px = view.aligner._cell_pixels(start, templates)
+    images = {sigma: cv2.GaussianBlur(undistorted, (0, 0), max(0.6, sigma * cell_px)) for sigma in (0.5, 0.25, 0.12)}
+    _score, start_details = view.aligner._score(start, images, 0.12, templates)
+    n_ref = max(1, sum(d.samples for d in start_details if d.ncc > -1.0))
+    return (view.aligner, images, templates, n_ref, view.name, view.aligner.min_ncc)
+
+
+def _solve_cameras_from(views, prior, start, search, yaw_prior):
+    prepared = [row for row in (_prepare_view(view, start, prior) for view in views) if row is not None]
+    if not prepared:
+        return StopResult(False, start, -1.0, why="no known tag is expected in view at this stop")
+    points = [row[0]._pivot(start, row[2]) for row in prepared]
+    pivot = np.mean(points, axis=0)
+    to_pose = StopAligner._pivot_frame(start, pivot)
+    noise = NOISE
+    n_ref = sum(row[3] for row in prepared)
+    min_ncc = min(row[5] for row in prepared)
+
+    def outside(pose):
+        return (abs(pose[0] - prior[0]) > search[0] * 1.25 or abs(pose[1] - prior[1]) > search[1] * 1.25
+                or abs(_wrap(pose[2] - prior[2])) > search[2] * 1.25)
+
+    def cost(params, sigma):
+        pose = to_pose(params)
+        if outside(pose):
+            return -math.inf
+        value = 0.0
+        for aligner, images, templates, n_i, _name, _min in prepared:
+            score, _details = aligner._score(pose, images, sigma, templates)
+            value += score * n_i / noise
+        if yaw_prior is not None:
+            value -= 0.5 * (_wrap(pose[2] - yaw_prior[0]) / yaw_prior[1]) ** 2
+        return value
+
+    span = search if start == prior else (0.012, 0.012, math.radians(1.5))
+    best = (cost((0.0, 0.0, 0.0), 0.5), (0.0, 0.0, 0.0))
+    grid = [np.linspace(-span[k], span[k], 9) for k in range(3)]
+    for a in grid[0]:
+        for b in grid[1]:
+            for c in grid[2]:
+                value = cost((a, b, c), 0.5)
+                if value > best[0]:
+                    best = (value, (a, b, c))
+    params = best[1]
+    for sigma in (0.5, 0.25, 0.12):
+        step = [span[0] / 8.0, span[1] / 8.0, span[2] / 8.0]
+        current = cost(params, sigma)
+        while step[0] > 1e-4 or step[2] > math.radians(0.01):
+            improved = False
+            for k in range(3):
+                for sign in (1.0, -1.0):
+                    trial = list(params)
+                    trial[k] += sign * step[k]
+                    value = cost(tuple(trial), sigma)
+                    if value > current:
+                        params, current, improved = tuple(trial), value, True
+            if not improved:
+                step = [v * 0.5 for v in step]
+    pose = to_pose(params)
+    details, weighted, weight = [], 0.0, 0.0
+    for aligner, images, templates, n_i, name, _min in prepared:
+        score, cam_details = aligner._score(pose, images, 0.12, templates)
+        for item in cam_details:
+            item.camera = name
+        details.extend(cam_details)
+        weighted += score * n_i
+        weight += n_i
+    score = weighted / weight if weight else -1.0
+    sigma = prepared[0][0]._sigma(params, to_pose, prepared[0][1], prepared[0][2], noise, yaw_prior, n_ref)
+    used = [d for d in details if d.ncc > -1.0]
+    cameras = ",".join(sorted({row[4] or "cam" for row in prepared}))
+    if not used:
+        return StopResult(False, pose, score, sigma, details, "the tags fell out of the image")
+    if score < min_ncc:
+        return StopResult(False, pose, score, sigma, details, f"pattern match {score:.2f} < {min_ncc} ({cameras})")
+    if outside(pose):
+        return StopResult(False, pose, score, sigma, details, "best match is outside the search window")
+    return StopResult(True, (pose[0], pose[1], _wrap(pose[2])), score, sigma, details)
