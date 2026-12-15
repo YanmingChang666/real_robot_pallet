@@ -9,7 +9,7 @@ setup(
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
         ("share/" + package_name, ["package.xml"]),
-        ("share/" + package_name + "/config", ["config/wheel_robot_arm.urdf", "config/left_arm_states.yaml", "config/left_arm_states_demo_slot0.yaml"]),
+        ("share/" + package_name + "/config", ["config/wheel_robot_arm.urdf", "config/left_arm_states.yaml", "config/left_arm_states_demo_slot0.yaml", "config/layer1_place_poses.yaml", "config/pose_check.rviz"]),
     ],
     install_requires=["setuptools"],
     zip_safe=True,
@@ -23,6 +23,7 @@ setup(
             "stack_eleven = wheel_robot_stack.stack_eleven:main",
             "arm_remap = wheel_robot_stack.arm_remap:main",
             "arm_base = wheel_robot_stack.arm_base:main",
+            "pose_check = wheel_robot_stack.pose_check:main",
             "retarget_stack = wheel_robot_stack.retarget_stack:main",
         ],
     },

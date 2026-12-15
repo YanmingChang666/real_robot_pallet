@@ -160,6 +160,19 @@ ros2 run wheel_robot_stack arm_base --measured 0.062,-1.620,-0.01 --torso 189,-2
     --target 0.62,-1.55,0.70,180,0,30
 ```
 
+## Check computed joints quickly (no Isaac)
+
+`retarget_stack` writes `retarget_out/<stop>_<time>.yaml`. `tools/pose_check.sh` puts the robot
+straight at that stop with those joints and checks limits and clearances (links, the carried
+carton, the stand / pallet / riser / cartons already placed), also along each joint move:
+
+```bash
+colcon build --packages-select robot_description        # once, for the meshes
+tools/pose_check.sh                                      # newest retarget_out file: report
+tools/pose_check.sh retarget_out/park_far_2_<time>.yaml --view    # + RViz, Enter = next state
+tools/pose_check.sh --stop park_east_4 --measured=1.0961,0.3652,179.4 --view   # compute here
+```
+
 ## Real-robot status
 
 1. **Working**: Cyclone connectivity, camera/lidar RViz, AprilTag localization skeleton, swerve bridge, W1 joint feedback on `/joint_states`  
