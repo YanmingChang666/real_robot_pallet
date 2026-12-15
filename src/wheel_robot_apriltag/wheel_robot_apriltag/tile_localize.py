@@ -82,6 +82,7 @@ from wheel_robot_apriltag.tag_fusion import (
     default_intrinsics,
     measure_floor,
     measurement_noise,
+    refine_planar,
     solve_tag,
     tag_in_world,
     wrap,
@@ -133,6 +134,17 @@ class TileLocalize(Node):
         self.declare_parameter("flip_vertical", False)
         self.declare_parameter("max_tag_distance", 2.6)
         self.declare_parameter("max_reprojection_px", 2.0)
+        # One (x, y, yaw) fitted to every corner of the frame's tags, camera tilt from
+        # the mount, instead of a median of per-tag 6-DoF solves (tag_fusion.refine_planar).
+        self.declare_parameter("joint_tag_fit", True)
+        # Camera roll / pitch on top of the mount, estimated in the joint fit whenever
+        # 2+ tags are in view and smoothed between frames: the chassis leans a few
+        # tenths of a degree differently at each spot of the floor (tag_fusion.refine_planar).
+        self.declare_parameter("fit_camera_tilt", True)
+        self.declare_parameter("tilt_cameras", "d435")  # comma-separated camera names
+        self.declare_parameter("tilt_sigma_deg", 0.5)  # pull towards the running estimate, per frame
+        self.declare_parameter("tilt_smoothing", 0.3)  # weight of a new frame in the running estimate
+        self.declare_parameter("tilt_max_deg", 2.0)  # a fit beyond this is not trusted (bad tag, wrong mount)
         self.declare_parameter("max_rate", 10.0)  # images per second per camera
         # "tags": start from the first good tag view; or a stop name / "x,y,yaw_deg".
         self.declare_parameter("init", "tags")
@@ -218,6 +230,7 @@ class TileLocalize(Node):
                 f"xyz {info['xyz']}; following joints {self.chain.names}"
             )
         self.filter = OdomCorrection()
+        self.camera_tilt = {}  # camera name -> (roll, pitch) rad on top of its mount, from the tags
         self.buffer = OdomBuffer(seconds=3.0)
         self.last_odom = None  # (stamp msg, pose, twist)
         self.prev_odom_pose = None
@@ -255,9 +268,12 @@ class TileLocalize(Node):
             if not image_topic:
                 self.get_logger().info(f"{name}: image topic empty, subscription skipped")
                 continue
-            # RealSense publishes reliable images. A best-effort subscriber is
-            # handed a frame and then nothing, so the pose topic stays silent.
-            image_qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST)
+            # RealSense publishes reliable images; a best-effort subscriber is handed a
+            # frame and then nothing. The Linkhou chassis camera publishes best effort,
+            # and a reliable subscriber never matches it: no chassis-camera fix at all
+            # (bags/nav_20261214_032528: 892 frames recorded, 0 processed).
+            reliability = ReliabilityPolicy.RELIABLE if name == "d435" else ReliabilityPolicy.BEST_EFFORT
+            image_qos = QoSProfile(depth=5, reliability=reliability, history=HistoryPolicy.KEEP_LAST)
             self.create_subscription(Image, image_topic, lambda m, n=name: self._on_image(n, m), image_qos)
             if info_topic:
                 self.create_subscription(
@@ -549,11 +565,37 @@ class TileLocalize(Node):
         )
         kept, dropped = consistent(accepted)
         rejected += [(m.tag_id, "disagrees with the other tags") for m in dropped]
+        if kept and bool(self.get_parameter("joint_tag_fit").value):
+            tilt_names = [n.strip() for n in str(self.get_parameter("tilt_cameras").value).split(",")]
+            tilt_on = bool(self.get_parameter("fit_camera_tilt").value) and name in tilt_names
+            tilt = self.camera_tilt.get(name, (0.0, 0.0)) if tilt_on else (0.0, 0.0)
+            joint = refine_planar(
+                kept, detections, self.tags, view["K"], view["base_T_camera"], view["D"],
+                base_height=float(self.get_parameter("base_height").value),
+                tilt=tilt, fit_tilt=tilt_on and len(kept) >= 2,
+                tilt_sigma=math.radians(float(self.get_parameter("tilt_sigma_deg").value)),
+            )
+            limit = float(self.get_parameter("max_reprojection_px").value)
+            nearest = min(kept, key=lambda m: m.distance)
+            if joint is not None and tilt_on and max(abs(v) for v in joint.tilt) > math.radians(
+                float(self.get_parameter("tilt_max_deg").value)
+            ):
+                joint = None
+            if joint is not None and joint.error_px <= limit and math.hypot(
+                joint.pose[0] - nearest.pose[0], joint.pose[1] - nearest.pose[1]
+            ) <= 0.15:
+                kept = [joint]
+                status["joint_fit_px"] = round(joint.error_px, 2)
+                if tilt_on:
+                    if len(joint.ids) >= 2 and not moving:
+                        w = float(self.get_parameter("tilt_smoothing").value)
+                        self.camera_tilt[name] = tuple((1.0 - w) * t + w * j for t, j in zip(tilt, joint.tilt))
+                    status["tilt_deg"] = [round(math.degrees(v), 2) for v in self.camera_tilt.get(name, tilt)]
         used = []
         if kept and moving:
             # The camera pose is only as good as the joints at this stamp; the
             # chassis camera and wheel odometry carry the pose meanwhile.
-            rejected += [(m.tag_id, "torso moving") for m in kept]
+            rejected += [(i, "torso moving") for m in kept for i in m.ids]
         elif kept:
             used = self._fuse(kept, odom_pose, stamp, rejected)
         status.update(
@@ -574,7 +616,7 @@ class TileLocalize(Node):
     def _fuse(self, kept, odom_pose, stamp, rejected):
         if not self.filter.initialized:
             nearest = min(kept, key=lambda m: m.distance)
-            if len(kept) < 2 and nearest.distance > 2.0:
+            if sum(len(m.ids) for m in kept) < 2 and nearest.distance > 2.0:
                 rejected.append((nearest.tag_id, "first fix needs 2 tags or one within 2 m"))
                 return []
             sigma_xy, sigma_yaw = measurement_noise(nearest.distance)
@@ -583,27 +625,27 @@ class TileLocalize(Node):
                 if m is not nearest:
                     self.filter.update(m.pose, odom_pose, *measurement_noise(m.distance), gate=False)
             self.get_logger().info(
-                f"localized from tags {[m.tag_id for m in kept]}: "
+                f"localized from tags {[i for m in kept for i in m.ids]}: "
                 f"({self.filter.world(odom_pose)[0]:.3f}, {self.filter.world(odom_pose)[1]:.3f})"
             )
             self._publish_fix(kept, odom_pose, stamp)
-            return [m.tag_id for m in kept]
+            return [i for m in kept for i in m.ids]
         used = []
         for m in sorted(kept, key=lambda m: m.distance):
             ok, nis = self.filter.update(m.pose, odom_pose, *measurement_noise(m.distance))
             if ok:
-                used.append(m.tag_id)
+                used.extend(m.ids)
             else:
-                rejected.append((m.tag_id, f"outside the expected error (NIS {nis:.0f})"))
+                rejected += [(i, f"outside the expected error (NIS {nis:.0f})") for i in m.ids]
         # Many frames in a row with agreeing tags that the filter refuses:
         # the wheels slipped far more than modelled. Start again from the tags.
-        if not used and len(kept) >= 2 and self.filter.rejected_in_row >= 15:
+        if not used and sum(len(m.ids) for m in kept) >= 2 and self.filter.rejected_in_row >= 15:
             nearest = min(kept, key=lambda m: m.distance)
             self.filter.reset(nearest.pose, odom_pose, *measurement_noise(nearest.distance))
-            self.get_logger().warn(f"re-localized from tags {[m.tag_id for m in kept]} after 15 refused frames")
-            used = [m.tag_id for m in kept]
+            used = [i for m in kept for i in m.ids]
+            self.get_logger().warn(f"re-localized from tags {used} after 15 refused frames")
         if used:
-            self._publish_fix([m for m in kept if m.tag_id in used], odom_pose, stamp)
+            self._publish_fix([m for m in kept if set(m.ids) & set(used)], odom_pose, stamp)
         return used
 
     def _publish_fix(self, measurements, odom_pose, stamp):

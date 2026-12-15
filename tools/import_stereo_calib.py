@@ -7,7 +7,11 @@ Inputs (calib/, from the embodiedStation calibration tool):
   stereo_camera_excalib.json   camera2 (agv) <- camera1 (head): X_agv = R X_head + t (mm)
 
 Outputs (calib/):
-  front_cam.yaml, d435_cam.yaml   lens files (ROS camera_calibration format)
+  front_cam.yaml                  chassis-camera lens (ROS camera_calibration format)
+  d435_cam.yaml                   only with --d435-lens. The RealSense camera_info is the factory
+                                  calibration; the embodiedStation fit (k2 1.19, k3 -4.88) folds over
+                                  near the image edge and broke 30 % of the tag solves in
+                                  bags/nav_20261214_032528 (camera_info: none).
   d435_calib.json                 head-D435 mount on waist_yaw_Link, same format as
                                   tools/calibrate_d435.sh writes
 
@@ -67,6 +71,7 @@ def main():
     parser.add_argument("--calib", default=str(ROOT / "calib"))
     parser.add_argument("--map", default="", help="tag map JSON (default: tools/tag_map.sh's choice, v1)")
     parser.add_argument("--waist", default="0,0,0", help="lift m, pitch rad, yaw rad when the stereo images were taken")
+    parser.add_argument("--d435-lens", action="store_true", help="also write d435_cam.yaml (overrides camera_info)")
     args = parser.parse_args()
     calib = Path(args.calib)
     map_path = Path(args.map) if args.map else None
@@ -78,7 +83,14 @@ def main():
     cameras = json.loads(map_path.read_text())["cameras"]
 
     front_size = lens_yaml(calib / "agv_camera_calib.json", "front_cam", calib / "front_cam.yaml")[:2]
-    d435_size = lens_yaml(calib / "head_camera_calib.json", "d435", calib / "d435_cam.yaml")[:2]
+    d435_lens = calib / "d435_cam.yaml"
+    if args.d435_lens:
+        d435_size = lens_yaml(calib / "head_camera_calib.json", "d435", d435_lens)[:2]
+    else:
+        d435_size = None
+        if d435_lens.exists():  # tile_nav_real.sh would load it over camera_info
+            (calib / "history").mkdir(exist_ok=True)
+            shutil.move(str(d435_lens), str(calib / "history" / f"d435_cam_{time.strftime('%Y%m%d_%H%M%S')}.yaml"))
 
     stereo = json.loads((calib / "stereo_camera_excalib.json").read_text())["data"]
     scale = 0.001 if stereo.get("translation_unit", "mm") == "mm" else 1.0
@@ -126,7 +138,8 @@ def main():
         "wall_ids": [int(t) for t in targets["wall_ids"]],
         "floor_ids": [int(t) for t in targets["floor_ids"]],
         "tags": {str(k): np.round(v, 8).tolist() for k, v in nominal.items()},
-        "intrinsics_source": {"front": str(calib / "front_cam.yaml"), "d435": str(calib / "d435_cam.yaml")},
+        "intrinsics_source": {"front": str(calib / "front_cam.yaml"),
+                              "d435": str(d435_lens) if args.d435_lens else "camera_info"},
     }
     out = calib / "d435_calib.json"
     if out.exists():
@@ -135,7 +148,8 @@ def main():
         shutil.copy(out, history / f"d435_calib_{time.strftime('%Y%m%d_%H%M%S')}.json")
     out.write_text(json.dumps(result, indent=2))
 
-    print(f"front_cam.yaml  {front_size[0]}x{front_size[1]}   d435_cam.yaml  {d435_size[0]}x{d435_size[1]}")
+    print(f"front_cam.yaml  {front_size[0]}x{front_size[1]}   "
+          + (f"d435_cam.yaml  {d435_size[0]}x{d435_size[1]}" if d435_size else "D435 lens: camera_info"))
     print(f"base_link -> d435_optical: xyz {result['base_T_d435_xyz']} m, rpy {result['base_T_d435_rpy_deg']} deg")
     print(f"  vs the map's nominal D435: {moved * 1000:.0f} mm, {math.degrees(turned):.1f} deg apart")
     print(f"mount {chain.tip} -> d435_optical at waist {result['waist_joints']}: xyz {result['xyz']} m, rpy {result['rpy_deg']} deg")

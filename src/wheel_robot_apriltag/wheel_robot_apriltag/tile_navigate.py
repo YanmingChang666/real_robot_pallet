@@ -59,6 +59,20 @@ class TileNavigate(AprilTagNavigate):
         self.declare_parameter("cross_track_gain", 1.0)
         self.declare_parameter("final_pos_tol", 0.02)
         self.declare_parameter("final_yaw_tol", 0.03)
+        # Between segments: turn in place only for a heading error above this
+        # (rad). Route headings differ by 90 deg; a degree or two is a tag
+        # correction, and the slide holds its world axis whatever the heading.
+        self.declare_parameter("segment_yaw_tol", 0.08)
+        # Position tolerance while turning in place between segments. Wheel scrub
+        # and tag corrections move the estimate a few cm during the turn; the next
+        # leg drives to an absolute point anyway, so do not slide back for it.
+        self.declare_parameter("turn_pos_tol", 0.08)
+        # Checkpoint: skip the stop while the localizer's own one-sigma is within
+        # these, and stop waiting once neither camera has seen any tag for
+        # checkpoint_blind_s (waiting at a spot with no tag in view cannot help).
+        self.declare_parameter("checkpoint_sigma_cm", 1.5)
+        self.declare_parameter("checkpoint_sigma_deg", 1.0)
+        self.declare_parameter("checkpoint_blind_s", 1.0)
         self.declare_parameter("margin", 0.08)
         self.declare_parameter("avoid_sheets", True)
         self.declare_parameter("wheel_contact", 0.05)
@@ -81,9 +95,13 @@ class TileNavigate(AprilTagNavigate):
         self.last_monitor = None
         self.queue = collections.deque()
         self.last_fix = None  # monotonic time of the last accepted tag fix
+        self.sigma = None  # (xy m, yaw rad) one-sigma from /apriltag/odom
+        self.last_frame = None  # monotonic time of the last processed camera frame
+        self.last_seen = None  # ... of the last frame with any tag detected
         self.guard = 0.05
         self.status_pub = self.create_publisher(String, "apriltag/nav_status", 10)
         self.create_subscription(PoseWithCovarianceStamped, "apriltag/tag_fix", self._on_fix, 10)
+        self.create_subscription(String, "apriltag/status", self._on_status, 20)
         self.create_subscription(String, "apriltag/goto_name", self._on_goal_name, 10)
         self.create_subscription(PoseStamped, "apriltag/goto", self._on_goal_pose, 10)
 
@@ -92,8 +110,22 @@ class TileNavigate(AprilTagNavigate):
     def _on_fix(self, _msg):
         self.last_fix = time.monotonic()
 
+    def _on_status(self, msg):
+        try:
+            data = json.loads(msg.data)
+        except ValueError:
+            return
+        if "camera" not in data or data.get("skipped"):
+            return
+        now = time.monotonic()
+        self.last_frame = now
+        if data.get("seen"):
+            self.last_seen = now
+
     def _on_odom(self, msg):
         super()._on_odom(msg)
+        cov = msg.pose.covariance
+        self.sigma = (math.sqrt(max(cov[0], cov[7], 0.0)), math.sqrt(max(cov[35], 0.0)))
         pose = self.pose
         if self.last_monitor is not None:
             moved = self.map.wheel_points(pose) - self.map.wheel_points(self.last_monitor)
@@ -205,7 +237,7 @@ class TileNavigate(AprilTagNavigate):
         ok = True
         last_segment = len(plan.segments) - 1
         for index, (yaw, points) in enumerate(plan.segments):
-            if ok and abs(wrap(yaw - self.pose[2])) > float(self.get_parameter("final_yaw_tol").value):
+            if ok and abs(wrap(yaw - self.pose[2])) > float(self.get_parameter("segment_yaw_tol").value):
                 ok = self._leg(self.pose[0], self.pose[1], yaw, turning=True, final=False)
             for k, (px, py) in enumerate(points):
                 if not ok:
@@ -213,7 +245,10 @@ class TileNavigate(AprilTagNavigate):
                 final = index == last_segment and k == len(points) - 1
                 if final:
                     self._checkpoint("the last leg runs on odometry since the previous fix")
-                ok = self._leg(px, py, yaw, turning=False, final=final)
+                # Roll through a corner only when the next point keeps this heading;
+                # before a turn in place, stop first.
+                corner = k < len(points) - 1
+                ok = self._leg(px, py, yaw, turning=False, final=final, pass_through=corner)
         if ok:
             gx, gy = plan.segments[-1][1][-1]
             ok = self._leg(gx, gy, plan.goal_yaw, turning=True, final=True)
@@ -248,8 +283,11 @@ class TileNavigate(AprilTagNavigate):
         self.sleep(float(self.get_parameter("dwell").value))
         return True
 
-    def _leg(self, x, y, yaw, turning, final):
+    def _leg(self, x, y, yaw, turning, final, pass_through=False):
         tol = float(self.get_parameter("final_pos_tol" if final else "leg_pos_tol").value)
+        if turning and not final:
+            tol = max(tol, float(self.get_parameter("turn_pos_tol").value))
+        self.pass_through = pass_through and not final and not turning
         params = [Parameter("pos_tol", Parameter.Type.DOUBLE, tol)]
         if final:
             params.append(Parameter("yaw_tol", Parameter.Type.DOUBLE, float(self.get_parameter("final_yaw_tol").value)))
@@ -284,13 +322,32 @@ class TileNavigate(AprilTagNavigate):
         max_age = float(self.get_parameter("fix_max_age").value)
         if self.last_fix is not None and time.monotonic() - self.last_fix <= max_age:
             return
+        # No recent fix, but the localizer still trusts its estimate: stopping
+        # here only makes the motion stutter where tags are sparse.
+        sigma_xy_max = float(self.get_parameter("checkpoint_sigma_cm").value) / 100.0
+        sigma_yaw_max = math.radians(float(self.get_parameter("checkpoint_sigma_deg").value))
+        if self.sigma is not None and self.sigma[0] <= sigma_xy_max and self.sigma[1] <= sigma_yaw_max:
+            self.get_logger().info(
+                f"Checkpoint: no fresh fix, but the estimate is within {self.sigma[0] * 100:.1f} cm / "
+                f"{math.degrees(self.sigma[1]):.1f} deg; not stopping"
+            )
+            return
         self._stop_wheels()
         stopped = time.monotonic()
         deadline = stopped + float(self.get_parameter("checkpoint_wait").value)
+        blind_s = float(self.get_parameter("checkpoint_blind_s").value)
         while rclpy.ok() and time.monotonic() < deadline:
             rclpy.spin_once(self, timeout_sec=0.05)
+            now = time.monotonic()
             if self.last_fix is not None and self.last_fix >= stopped:
-                self.get_logger().info(f"Checkpoint: fresh tag fix after {time.monotonic() - stopped:.1f} s")
+                self.get_logger().info(f"Checkpoint: fresh tag fix after {now - stopped:.1f} s")
+                return
+            frames_since = self.last_frame is not None and self.last_frame >= stopped
+            seen_since = self.last_seen is not None and self.last_seen >= stopped
+            if now - stopped >= blind_s and frames_since and not seen_since:
+                self.get_logger().warn(
+                    f"Checkpoint: no tag in view of either camera for {now - stopped:.1f} s; {without}"
+                )
                 return
         self.get_logger().warn(
             f"Checkpoint: no tag fix in {float(self.get_parameter('checkpoint_wait').value):.1f} s; {without}"

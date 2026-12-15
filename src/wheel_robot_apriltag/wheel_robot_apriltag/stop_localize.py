@@ -11,8 +11,15 @@ strip of the stand tag.
 
     ros2 run wheel_robot_apriltag apriltag_stop_localize --ros-args \
         -p front_camera_yaml:=$PWD/calib/front_cam.yaml \
-        -p d435_camera_yaml:=$PWD/calib/d435_cam.yaml \
-        -p d435_calib:=$PWD/calib/d435_calib.json
+        -p d435_calib:=$PWD/calib/d435_calib.json \
+        -p stop_tags_file:=$PWD/calib/stop_tags.json \
+        -p base_z:=0.040
+
+``base_z`` 0.040 is the height tile_localize (``base_height``) and the D435 mount
+calibration use; the map's ``base_z`` (0.05) puts both cameras 1 cm higher.
+The D435 lens comes from its CameraInfo (``d435_info``); leave ``d435_camera_yaml``
+empty unless that file was checked (the embodiedStation fit folds over near the
+image border, see tools/import_stereo_calib.py).
     ros2 topic pub --once /apriltag/localize_stop std_msgs/msg/String "{data: pickup}"
 
 Request: a stop name of the tile map, or ``x,y,yaw_deg``. Answer, one JSON
@@ -23,7 +30,8 @@ message on ``/apriltag/stop_pose``:
      "measured": [x, y, yaw_deg],           base_link in the world, median of the frames
      "offset": [ahead_m, left_m, yaw_deg],  measured - nominal, in the stop's frame
      "sigma": [x_m, y_m, yaw_deg], "spread_mm": ..., "frames": [used, taken],
-     "tags": [{"id": 131, "visible": 0.62, "ncc": 0.97}], "why": ""}
+     "tags": [{"id": 131, "visible": 0.62, "ncc": 0.97}], "d435_tilt_deg": [r, p],
+     "attempt": 1, "why": ""}
 
 The prior is the localizer's estimate (``/apriltag/odom``) when it is within
 ``prior_max_offset`` (0.10 m) of the stop, else the stop itself; the pose is
@@ -39,6 +47,21 @@ Tags come from the map: ``tags`` (floor grid and pallet faces) and
      "right": [0, -1, 0], "up": [0, 0, 1], "note": "stand front face"}
 
 ``right`` is image right and ``up`` image up as the camera faces the tag.
+
+Settling: after a request, frames count only once the chassis has been below
+``still_speed`` and the torso joints still (``still_deg`` / ``still_mm``) for
+``settle_s``: the head sways for a second or two after the chassis stops. Then
+``frames`` frames are solved and their median taken. A frame counts only with
+``min_tags`` tags in it (all cameras together); when fewer than half the frames
+count or they disagree by more than ``max_spread_mm``, the stop is measured again,
+up to ``retries`` times, before it is reported unusable.
+
+Head tilt (``fit_camera_tilt``): the chassis leans a few tenths of a degree
+differently at every spot of the floor, which through the 1.2 m high D435 moves
+the chassis by up to ~2 cm. From each settled D435 frame with 2+ whole floor
+tags, the camera roll / pitch on top of the mount is fitted
+(tag_fusion.refine_planar) and the median of the frames so far tilts the D435
+for the match. The answer carries it as ``d435_tilt_deg`` ([roll, pitch]).
 
 At a park the chassis camera (about 0.21 m up, 0.20-0.24 m from the face)
 sees only the lower 20-50 % of the pallet tag in front of it: the image
@@ -63,7 +86,7 @@ from std_msgs.msg import String
 from wheel_robot_apriltag.joint_buffer import JointBuffer
 from wheel_robot_apriltag.localize import _gray
 from wheel_robot_apriltag.partial_tag import CameraView, StopAligner, TagModel, solve_cameras
-from wheel_robot_apriltag.tag_fusion import Detector, camera_in_base
+from wheel_robot_apriltag.tag_fusion import Detector, camera_in_base, consistent, measure_floor, refine_planar, tilted
 
 
 def tag_models(world):
@@ -150,10 +173,19 @@ class StopLocalize(Node):
         super().__init__("apriltag_stop_localize")
         self.declare_parameter("map_path", "wheel_robot_floor_tags_1x1.json")
         self.declare_parameter("camera", "front_cam")  # entry of the map's "cameras": the mount on base_link
-        self.declare_parameter("image", "/driver/camera/front_cam/image/Data")
-        self.declare_parameter("camera_info", "/driver/camera/front_cam/camera_info")
+        self.declare_parameter("image", "/driver/camera/camera_front/image/Data")
+        self.declare_parameter("camera_info", "/driver/camera/camera_front/camera_info")
         self.declare_parameter("front_camera_yaml", "")  # lens file; else CameraInfo
-        self.declare_parameter("frames", 3)
+        self.declare_parameter("frames", 8)
+        self.declare_parameter("settle_s", 1.0)  # s still (chassis and torso) before frames count
+        self.declare_parameter("still_deg", 0.3)  # waist change allowed while settling
+        self.declare_parameter("still_mm", 3.0)  # lift change allowed while settling
+        self.declare_parameter("min_tags", 2)  # tags a frame needs, all cameras together
+        self.declare_parameter("max_spread_mm", 10.0)  # frames further apart: measure again
+        self.declare_parameter("retries", 1)  # measure again this often before giving up
+        self.declare_parameter("fit_camera_tilt", True)
+        self.declare_parameter("tilt_sigma_deg", 1.0)
+        self.declare_parameter("tilt_max_deg", 2.0)
         self.declare_parameter("search_xy", 0.04)
         self.declare_parameter("search_yaw_deg", 4.0)
         self.declare_parameter("yaw_sigma_deg", 0.5)  # 0: no yaw prior
@@ -220,6 +252,7 @@ class StopLocalize(Node):
         self.lock = threading.Lock()
         self.job = None  # {"stop", "nominal", "results", "taken"}
         self.odom = None
+        self.still_since = None  # clock time the chassis came below still_speed
         self.pub = self.create_publisher(String, "/apriltag/stop_pose", 10)
         self.create_subscription(String, "/apriltag/localize_stop", self._on_request, 10)
         self.create_subscription(Image, str(self.get_parameter("image").value),
@@ -273,6 +306,48 @@ class StopLocalize(Node):
         yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         speed = math.hypot(msg.twist.twist.linear.x, msg.twist.twist.linear.y)
         self.odom = (msg.pose.pose.position.x, msg.pose.pose.position.y, yaw, speed)
+        if speed > float(self.get_parameter("still_speed").value):
+            self.still_since = None
+        elif self.still_since is None:
+            self.still_since = self._now()
+
+    def _now(self):
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    def _settled(self, d435_stamp):
+        """Why the robot is not settled yet, or "" when it is."""
+        settle = float(self.get_parameter("settle_s").value)
+        if self.odom is not None and (self.still_since is None or self._now() - self.still_since < settle):
+            return "chassis settling"
+        if self.chain is not None and d435_stamp is not None and self.joints.items:
+            rad = math.radians(float(self.get_parameter("still_deg").value))
+            metres = float(self.get_parameter("still_mm").value) / 1000.0
+            tolerances = {n: (metres if "linear" in n else rad) for n in self.chain.names}
+            still, _spans = self.joints.still(d435_stamp, settle, tolerances,
+                                              slack=float(self.get_parameter("joint_slack").value))
+            if not still:
+                return "torso settling"
+        return ""
+
+    def _d435_tilt(self, job, gray_detections, pose_T):
+        """Fit the D435 roll / pitch from whole floor tags in this frame; the median of the job's fits."""
+        if not bool(self.get_parameter("fit_camera_tilt").value) or self.d435_K is None:
+            return (0.0, 0.0)
+        floor_tags = {int(t["id"]): t for t in self.world.get("tags", []) if t.get("kind") != "pallet"}
+        accepted, _ = measure_floor(gray_detections, floor_tags, self.d435_K, pose_T, self.d435_D,
+                                    max_distance=3.0, max_error_px=3.0)
+        kept, _ = consistent(accepted)
+        if len(kept) >= 2:
+            fit = refine_planar(kept, gray_detections, floor_tags, self.d435_K, pose_T, self.d435_D,
+                                base_height=self.base_z, fit_tilt=True,
+                                tilt_sigma=math.radians(float(self.get_parameter("tilt_sigma_deg").value)))
+            limit = math.radians(float(self.get_parameter("tilt_max_deg").value))
+            if fit is not None and fit.error_px <= 2.0 and max(abs(v) for v in fit.tilt) <= limit:
+                job["tilts"].append(fit.tilt)
+        if not job["tilts"]:
+            return (0.0, 0.0)
+        tilts = np.array(job["tilts"])
+        return (float(np.median(tilts[:, 0])), float(np.median(tilts[:, 1])))
 
     def _on_request(self, msg):
         nominal = stop_pose(self.world, msg.data)
@@ -280,7 +355,8 @@ class StopLocalize(Node):
             self._answer({"stop": msg.data, "ok": False, "why": "unknown stop (name of the map, or x,y,yaw_deg)"})
             return
         with self.lock:
-            self.job = {"stop": msg.data.strip(), "nominal": nominal, "results": [], "taken": 0}
+            self.job = {"stop": msg.data.strip(), "nominal": nominal, "results": [], "taken": 0,
+                        "tilts": [], "attempt": 1, "waiting": ""}
             self.latest = {"front": None, "d435": None}
             self._used_front = None
         self.get_logger().info(f"localizing at '{msg.data.strip()}'")
@@ -329,16 +405,25 @@ class StopLocalize(Node):
             return
         if front[0] == self._used_front:
             return
+        d435 = self.latest.get("d435")
+        waiting = self._settled(d435[0] if d435 is not None else None)
+        if waiting:
+            if waiting != job["waiting"]:
+                self.get_logger().info(f"waiting: {waiting}")
+                job["waiting"] = waiting
+            return
         height, width = front[1].shape[:2]
         if self.aligner is None or (self.aligner.width, self.aligner.height) != (width, height):
             self.aligner = StopAligner(
                 self.K, self.D, (width, height), self.base_T_camera, self.tags, base_z=self.base_z, occluders=self.boxes
             )
         views = [CameraView(self.aligner, front[1], front[2], "front")]
-        d435 = self.latest.get("d435")
+        tilt = None
         if d435 is not None and self.d435_K is not None:
             pose_T = self._d435_T(d435[0])
             if pose_T is not None:
+                tilt = self._d435_tilt(job, d435[2], pose_T)
+                pose_T = tilted(pose_T, *tilt)
                 dh, dw = d435[1].shape[:2]
                 if (self.d435_aligner is None or (self.d435_aligner.width, self.d435_aligner.height) != (dw, dh)):
                     self.d435_aligner = StopAligner(
@@ -355,44 +440,64 @@ class StopLocalize(Node):
         )
         result = solve_cameras(views, prior, search=search, yaw_prior=yaw_prior)
         self._used_front = front[0]
+        # a tag counts only when it matched (a cut or hidden one can score near 0)
+        min_ncc = min(v.aligner.min_ncc for v in views)
+        n_tags = len({t.tag_id for t in result.tags if t.ncc >= min_ncc})
+        if result.ok and n_tags < int(self.get_parameter("min_tags").value):
+            result.ok = False
+            result.why = f"only {n_tags} tag(s) matched"
         job["results"].append(result)
         job["taken"] += 1
+        job["tilt"] = tilt
         names = ",".join(v.name for v in views)
+        tilt_note = "" if tilt is None else f" d435 tilt {math.degrees(tilt[0]):+.2f}/{math.degrees(tilt[1]):+.2f} deg"
         self.get_logger().info(
-            f"frame {job['taken']}: cameras [{names}] score {result.score:.2f} ok={result.ok} {result.why}"
+            f"frame {job['taken']}: cameras [{names}] tags {n_tags} score {result.score:.2f} ok={result.ok}"
+            f"{tilt_note} {result.why}"
         )
         if job["taken"] < int(self.get_parameter("frames").value):
             return
+        answer = self._finish(job, yaw_prior is not None)
+        if not answer.get("ok") and job["attempt"] <= int(self.get_parameter("retries").value):
+            self.get_logger().warning(f"attempt {job['attempt']} not usable ({answer.get('why')}): measuring again")
+            with self.lock:
+                if self.job is job:
+                    job.update(results=[], taken=0, tilts=[], waiting="", attempt=job["attempt"] + 1)
+            return
         with self.lock:
-            self.job = None
-        self._finish(job, yaw_prior is not None)
+            if self.job is job:
+                self.job = None
+        self._answer(answer)
 
     def _finish(self, job, used_yaw_prior):
         nominal = job["nominal"]
         good = [r for r in job["results"] if r.ok]
         answer = {"stop": job["stop"], "nominal": [round(nominal[0], 4), round(nominal[1], 4), round(math.degrees(nominal[2]), 2)],
-                  "frames": [len(good), job["taken"]], "yaw_prior": used_yaw_prior}
+                  "frames": [len(good), job["taken"]], "yaw_prior": used_yaw_prior, "attempt": job["attempt"]}
+        if job.get("tilt") is not None:
+            answer["d435_tilt_deg"] = [round(math.degrees(v), 3) for v in job["tilt"]]
         pose, spread = fuse(job["results"])
         if pose is None:
             reasons = sorted({r.why for r in job["results"] if r.why})
             answer.update(ok=False, why="; ".join(reasons) or "no frame solved")
-            self._answer(answer)
-            return
+            return answer
+        max_spread = float(self.get_parameter("max_spread_mm").value) / 1000.0
         off = offset_in_stop(nominal, pose)
         last = good[-1]
         answer.update(
-            ok=len(good) * 2 >= job["taken"] and spread < 0.01,
+            ok=len(good) * 2 >= job["taken"] and spread < max_spread,
             measured=[round(pose[0], 4), round(pose[1], 4), round(math.degrees(pose[2]), 3)],
             offset=[round(off[0], 4), round(off[1], 4), round(math.degrees(off[2]), 3)],
             sigma=[round(last.sigma[0], 4), round(last.sigma[1], 4), round(math.degrees(last.sigma[2]), 3)],
             spread_mm=round(spread * 1000, 1),
             tags=[{"id": t.tag_id, "camera": t.camera, "visible": round(t.visible, 2), "ncc": round(t.ncc, 3)}
                   for t in last.tags],
-            why="" if spread < 0.01 else f"frames disagree by {spread * 1000:.0f} mm",
+            why="" if spread < max_spread else f"frames disagree by {spread * 1000:.0f} mm",
         )
         if len(good) * 2 < job["taken"]:
-            answer["why"] = f"only {len(good)} of {job['taken']} frames solved"
-        self._answer(answer)
+            reasons = sorted({r.why for r in job["results"] if r.why})
+            answer["why"] = f"only {len(good)} of {job['taken']} frames solved" + (f" ({'; '.join(reasons)})" if reasons else "")
+        return answer
 
     def _answer(self, answer):
         text = json.dumps(answer)

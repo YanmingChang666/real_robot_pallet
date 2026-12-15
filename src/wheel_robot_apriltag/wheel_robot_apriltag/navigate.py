@@ -61,6 +61,9 @@ class AprilTagNavigate(Node):
         self.declare_parameter("direction_check_deg", 60.0)
         self.declare_parameter("direction_check_s", 1.5)
         self.pose_history = collections.deque(maxlen=200)
+        # Set by a caller for a waypoint the route only passes through: return
+        # as soon as it is reached, without stopping and settling there.
+        self.pass_through = False
         self.manual_move = bool(self.get_parameter("manual_move").value)
         self.via_cmd_vel = self.manual_move
         self.cmd_pub = None
@@ -271,6 +274,7 @@ class AprilTagNavigate(Node):
         check_deg = float(self.get_parameter("direction_check_deg").value)
         check_s = float(self.get_parameter("direction_check_s").value)
         goal = (float(x), float(y), float(yaw))
+        reached = False
         while rclpy.ok() and self.get_clock().now() < deadline:
             if not self._pose_fresh():
                 self._hold_still(hold)
@@ -287,7 +291,21 @@ class AprilTagNavigate(Node):
                     self.pose, goal, travel_yaw, False, pos_tol=pos_tol, yaw_tol=yaw_tol
                 )
             forward, lateral, turn = self._keep_off_pallet(forward, lateral, turn)
+            if not done and reached:
+                # Hysteresis: once inside the tolerance, a tag fix that nudges the
+                # estimate by a centimetre or a degree is not worth re-steering all
+                # four modules for a tiny slide or yaw (seen as stop-and-twitch when
+                # tags come and go). Only a clearly larger error resumes driving.
+                gap_xy = math.hypot(goal[0] - base_x, goal[1] - base_y)
+                gap_yaw = abs(wrap(goal[2] - base_yaw))
+                if gap_xy <= 2.0 * pos_tol and (not turning or gap_yaw <= 2.0 * yaw_tol):
+                    forward, lateral, turn, done = 0.0, 0.0, 0.0, True
+            if done and self.pass_through and not turning:
+                # A corner of the route: the next leg pulls any overshoot back
+                # (cross-track gain), so keep rolling instead of stopping here.
+                return True
             if done:
+                reached = True
                 if settled == 0:
                     settle_yaw = base_yaw
                 settled += 1

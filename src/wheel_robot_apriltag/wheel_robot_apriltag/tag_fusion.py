@@ -149,13 +149,15 @@ def solve_tag(corners, size, K, D=None):
 class TagMeasurement:
     """One floor tag's verdict on where the chassis is."""
 
-    __slots__ = ("tag_id", "pose", "distance", "error_px")
+    __slots__ = ("tag_id", "pose", "distance", "error_px", "ids", "tilt")
 
-    def __init__(self, tag_id, pose, distance, error_px):
+    def __init__(self, tag_id, pose, distance, error_px, ids=None):
         self.tag_id = tag_id
         self.pose = pose  # (x, y, yaw) of base_link in the world
         self.distance = distance  # camera to tag, metres
         self.error_px = error_px
+        self.ids = list(ids) if ids is not None else [tag_id]  # tags behind this verdict
+        self.tilt = None  # (roll, pitch) of the camera used by refine_planar
 
 
 def chassis_from_tag(tag, camera_T_tag, base_T_camera):
@@ -189,6 +191,124 @@ def measure_floor(detections, tags, K, base_T_camera, D=None, max_distance=2.5, 
         pose = chassis_from_tag(tag, camera_T_tag, base_T_camera)
         accepted.append(TagMeasurement(tag_id, pose, distance, error))
     return accepted, rejected
+
+
+def _tag_corners_world(tag):
+    """The four outer corners in the world, in OpenCV's detection order (see the module docstring)."""
+    h = float(tag["size"]) / 2.0
+    local = np.array([[-h, h, 0.0, 1.0], [h, h, 0.0, 1.0], [h, -h, 0.0, 1.0], [-h, -h, 0.0, 1.0]])
+    return (tag_in_world(tag) @ local.T).T[:, :3]
+
+
+def _planar(pose, z):
+    x, y, yaw = pose
+    c, s = math.cos(yaw), math.sin(yaw)
+    T = np.eye(4)
+    T[:2, :2] = [[c, -s], [s, c]]
+    T[:3, 3] = [x, y, z]
+    return T
+
+
+def tilted(base_T_camera, roll, pitch):
+    """``base_T_camera`` turned by ``roll`` / ``pitch`` (rad) about base_link's x / y axes, at the camera.
+
+    The lean of the chassis on the floor, or a sag of the torso, shows up in the
+    camera as such a turn; the camera stays where it is.
+    """
+    if not roll and not pitch:
+        return base_T_camera
+    cr, sr, cp, sp = math.cos(roll), math.sin(roll), math.cos(pitch), math.sin(pitch)
+    Rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]])
+    Ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]])
+    out = np.array(base_T_camera, float)
+    out[:3, :3] = Rx @ Ry @ out[:3, :3]
+    return out
+
+
+def refine_planar(measurements, detections, tags, K, base_T_camera, D=None, base_height=0.0,
+                  iterations=12, huber_px=1.0, tilt=(0.0, 0.0), fit_tilt=False, tilt_sigma=math.radians(0.5)):
+    """One chassis pose from every corner of every tag in ``measurements``, jointly.
+
+    Each tag's own 6-DoF solve takes the camera tilt from that one small square,
+    which at 1.5-2.5 m is off by a degree or two; through the camera height that
+    moves the chassis several centimetres, differently for each tag. Here the
+    camera pose is fixed by its mount and the chassis by the floor (base_link at
+    ``base_height``), so only ``(x, y, yaw)`` is solved, against all corners at once
+    (Gauss-Newton with Huber weights, from the median of the per-tag poses).
+
+    ``tilt``: (roll, pitch) of the camera on top of the mount (see ``tilted``).
+    With ``fit_tilt`` it is solved too, pulled towards ``tilt`` with ``tilt_sigma``
+    (rad, weighed like one corner off by ``huber_px``): the chassis leans a few
+    tenths of a degree differently at every spot of a real floor, about 2 cm on
+    the floor through a 1.2 m high camera (bags/nav_20261214_032528: head pitch
+    -0.56 deg at the start, +0.24 deg at the pickup). Only tags spread over the
+    image pin it; with one small tag the prior keeps it.
+
+    Returns a ``TagMeasurement`` carrying every tag id and ``tilt`` (roll, pitch
+    used), or None when there is nothing to fit or the fit does not converge.
+    """
+    corners = {tag_id: np.asarray(c, float).reshape(4, 2) for tag_id, c in detections}
+    used = [m for m in measurements if m.tag_id in corners and m.tag_id in tags]
+    if not used:
+        return None
+    world = np.vstack([_tag_corners_world(tags[m.tag_id]) for m in used])
+    image = np.vstack([corners[m.tag_id] for m in used]).ravel()
+    dist = np.zeros(5) if D is None else np.asarray(D, float)
+    tilt0 = np.array([float(tilt[0]), float(tilt[1])])
+    fixed_camera_T_base = np.linalg.inv(tilted(base_T_camera, *tilt0))
+    n = 5 if fit_tilt else 3
+
+    def residual(p):
+        camera_T_base = np.linalg.inv(tilted(base_T_camera, p[3], p[4])) if fit_tilt else fixed_camera_T_base
+        camera_T_world = camera_T_base @ np.linalg.inv(_planar(p[:3], base_height))
+        points = (camera_T_world[:3, :3] @ world.T).T + camera_T_world[:3, 3]
+        if (points[:, 2] <= 0.05).any():
+            return None
+        projected, _ = cv2.projectPoints(points, np.zeros(3), np.zeros(3), K, dist)
+        r = projected.reshape(-1) - image
+        if fit_tilt:
+            r = np.concatenate([r, (p[3:5] - tilt0) / tilt_sigma * huber_px])
+        return r
+
+    p = np.array([
+        float(np.median([m.pose[0] for m in used])),
+        float(np.median([m.pose[1] for m in used])),
+        math.atan2(float(np.median([math.sin(m.pose[2]) for m in used])),
+                   float(np.median([math.cos(m.pose[2]) for m in used]))),
+    ] + (list(tilt0) if fit_tilt else []))
+    steps = np.array([1.0e-4, 1.0e-4, 1.0e-5, 1.0e-5, 1.0e-5])[:n]
+    for _ in range(iterations):
+        r = residual(p)
+        if r is None:
+            return None
+        J = np.empty((r.size, n))
+        for k in range(n):
+            q = p.copy()
+            q[k] += steps[k]
+            rq = residual(q)
+            if rq is None:
+                return None
+            J[:, k] = (rq - r) / steps[k]
+        a = np.abs(r)
+        w = np.where(a <= huber_px, 1.0, huber_px / np.maximum(a, 1e-12))
+        if fit_tilt:
+            w[-2:] = 1.0  # the prior is quadratic
+        H = J.T @ (J * w[:, None]) + 1e-9 * np.eye(n)
+        delta = -np.linalg.solve(H, J.T @ (w * r))
+        p = p + delta
+        if np.all(np.abs(delta[:2]) < 1e-6) and np.all(np.abs(delta[2:]) < 1e-7):
+            break
+    r = residual(p)
+    if r is None or not np.all(np.isfinite(p)):
+        return None
+    if fit_tilt:
+        r = r[:-2]
+    rms = float(np.sqrt(np.mean(r.reshape(-1, 2) ** 2) * 2.0))
+    nearest = min(used, key=lambda m: m.distance)
+    out = TagMeasurement(nearest.tag_id, (float(p[0]), float(p[1]), float(wrap(p[2]))), nearest.distance, rms,
+                         ids=[m.tag_id for m in used])
+    out.tilt = (float(p[3]), float(p[4])) if fit_tilt else (float(tilt0[0]), float(tilt0[1]))
+    return out
 
 
 def consistent(measurements, metres=0.08, radians=0.06):
