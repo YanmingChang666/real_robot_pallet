@@ -131,6 +131,35 @@ Look at the pallet with the torso still before each place.
 | `calib/captures/` | raw captures (`tools/calibrate_d435.sh solve` re-solves the last session) |
 | `calib/history/` | previous calibrations |
 
+## Arm base at a stop
+
+After the navigator arrives: measure the chassis, let your own program move the
+lift / waist to the working posture, then read where each arm base is.
+
+```bash
+# 1) precise stop measurement (settles, 8 frames, D435 tilt)
+ros2 run wheel_robot_apriltag apriltag_stop_localize --ros-args \
+    -p front_camera_yaml:=$PWD/calib/front_cam.yaml -p d435_calib:=$PWD/calib/d435_calib.json \
+    -p stop_tags_file:=$PWD/calib/stop_tags.json -p base_z:=0.040
+# 2) arm bases (and end-effector targets of the stop in each base frame)
+ros2 run wheel_robot_stack arm_base --ros-args -p targets_file:=$PWD/calib/arm_targets.yaml
+# at the stop
+ros2 topic pub --once /apriltag/localize_stop std_msgs/msg/String "{data: pickup}"
+#    ... your program moves the waist; arm_base waits for it to settle, measures
+#    the stop again at that posture, then publishes:
+ros2 topic echo /arm_base/state      # JSON: chassis, torso, arms.L / arms.R (xyz, quat, rpy, matrix, targets)
+```
+
+`/arm_base/left` / `/arm_base/right` (PoseStamped in `world`) and TF `world` ->
+`left_arm_base` / `right_arm_base` carry the same. The arm base is the frame of
+`Link1_L_joint` / `Link1_R_joint` at zero on `waist_yaw_Link`; give the vendor
+controller's base frame as `arm_base_offset_L` if it differs. Offline:
+
+```bash
+ros2 run wheel_robot_stack arm_base --measured 0.062,-1.620,-0.01 --torso 189,-22.92,0 \
+    --target 0.62,-1.55,0.70,180,0,30
+```
+
 ## Real-robot status
 
 1. **Working**: Cyclone connectivity, camera/lidar RViz, AprilTag localization skeleton, swerve bridge, W1 joint feedback on `/joint_states`  
