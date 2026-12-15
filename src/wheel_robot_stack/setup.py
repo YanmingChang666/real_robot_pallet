@@ -23,6 +23,7 @@ setup(
             "stack_eleven = wheel_robot_stack.stack_eleven:main",
             "arm_remap = wheel_robot_stack.arm_remap:main",
             "arm_base = wheel_robot_stack.arm_base:main",
+            "retarget_stack = wheel_robot_stack.retarget_stack:main",
         ],
     },
 )
