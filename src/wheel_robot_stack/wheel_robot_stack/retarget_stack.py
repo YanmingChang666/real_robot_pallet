@@ -24,7 +24,13 @@ apriltag_stop_localize for the precise pose (``/apriltag/localize_stop`` ->
 30, ``--max-yaw-deg`` 2 from the stop, the simulation's base tolerance), then
 re-solve that stop's poses. Without an answer in ``--localize-timeout`` s the
 navigator's estimate is used and said so (``--no-fallback``: no joints).
-A stop_pose requested by hand is handled the same way.
+A stop_pose requested by hand is handled the same way. After the waist has
+finished the move, publish ``/retarget_stack/recompute`` (optional pose name).
+The node reads ``waist_pitch_Link`` and ``waist_yaw_Link`` from ``/joint_states``,
+takes the difference from the taught waist of that pose, and solves the arm
+again so the cup stays on the world target under the waist that was reached.
+Lift stays the taught value. Empty data picks the pose whose taught waist is
+closest to the feedback.
 
 Cartesian values, all in the real ``left_arm_base`` of that pose's torso (the
 base moves with the lift and the waist, so they are given per pose):
@@ -209,10 +215,11 @@ def poses_at(stop, layer=None):
     return [], f"no poses for '{stop}' (built-in: {PICK_STOP}, {PLACE_STOP}; others need --layer)"
 
 
-def retarget(stop, reference, measured, layer=None, remapper=None, bases=None):
+def retarget(stop, reference, measured, layer=None, remapper=None, bases=None, torso_of=None):
     """One dict per pose of ``stop``: world cup, cup in the real arm base, joints to command.
 
     ``reference`` is where the chassis stood when the poses were taught (the stop).
+    ``torso_of(pose)`` gives the body joints to lock (the waist that was actually reached).
     """
     remapper = remapper or Remapper()
     bases = bases or ArmBases()
@@ -223,7 +230,8 @@ def retarget(stop, reference, measured, layer=None, remapper=None, bases=None):
         preset = joints_of(pose)
         if world_fixed:
             cup = remapper.chain.fk(preset, chassis_transform(*reference))
-            solved, problem = remapper.remap(preset, reference, measured)
+            torso = torso_of(pose) if torso_of else None
+            solved, problem = remapper.remap(preset, reference, measured, torso=torso)
         else:
             # held relative to the chassis: same joints wherever it stopped
             solved, problem = preset, ""
@@ -462,6 +470,8 @@ def live(stops, layer, args, ros_args):
 
     rclpy.init(args=ros_args)
     node = rclpy.create_node("retarget_stack")
+    node.declare_parameter("no_localize", False)
+    args.no_localize = args.no_localize or bool(node.get_parameter("no_localize").value)
     qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
     pub = node.create_publisher(String, "/retarget_stack/poses", qos)
     joints_pub = node.create_publisher(String, "/retarget_stack/joints", qos)
@@ -500,6 +510,7 @@ def live(stops, layer, args, ros_args):
             joints_pub.publish(String(data=json.dumps({"ok": False, "stop": stop, "why": f"not in position: {check}"})))
             return
         log.info(f"'{stop}' 到位 ({source}): {check}")
+        state["here"] = {"stop": stop, "measured": measured, "source": source, "check": f"到位 {check}"}
         publish(stop, measured, source, f"到位 {check}")
 
     def on_nav(msg):
@@ -544,6 +555,75 @@ def live(stops, layer, args, ros_args):
         x, y, yaw = answer["measured"]
         judge(stop, (float(x), float(y), math.radians(float(yaw))), f"精定位 spread {answer.get('spread_mm')} mm")
 
+    def on_joints(msg):
+        state["joints"] = dict(zip(msg.name, msg.position))
+
+    def on_recompute(msg):
+        """Re-solve the arm for the waist that /joint_states says has actually been reached."""
+        here = state.get("here")
+        if here is None:
+            log.error("还没有到站结果，腰动完后无法重算")
+            return
+        joints = state.get("joints") or {}
+        missing = [n for n in ("waist_pitch_Link", "waist_yaw_Link") if n not in joints]
+        if missing:
+            log.error(f"/joint_states 没有 {', '.join(missing)}，确认 w1_joint_bridge 在跑")
+            return
+        poses, _note = poses_at(here["stop"], layer)
+        fixed = [(pose, joints_of(pose)) for pose, world_fixed in poses if world_fixed]
+        if not fixed:
+            log.warning(f"'{here['stop']}' 没有要按腰部重算的姿态")
+            return
+        asked = msg.data.strip()
+        if asked:
+            match = [item for item in fixed if item[0][0] == asked]
+            if not match:
+                log.error(f"没有姿态 '{asked}'。可选: " + "、".join(p[0] for p, _q in fixed))
+                return
+            ref_pose, ref_q = match[0]
+        else:
+            ref_pose, ref_q = min(
+                fixed,
+                key=lambda item: abs(item[1]["waist_pitch_Link"] - joints["waist_pitch_Link"])
+                + abs(item[1]["waist_yaw_Link"] - joints["waist_yaw_Link"]),
+            )
+        bias_pitch = joints["waist_pitch_Link"] - ref_q["waist_pitch_Link"]
+        bias_yaw = joints["waist_yaw_Link"] - ref_q["waist_yaw_Link"]
+
+        def torso_of(pose):
+            taught = joints_of(pose)
+            return {
+                "waist_pitch_Link": taught["waist_pitch_Link"] + bias_pitch,
+                "waist_yaw_Link": taught["waist_yaw_Link"] + bias_yaw,
+            }
+
+        log.info(
+            f"腰部已执行，按反馈重算 '{here['stop']}'（对照 {ref_pose[0]}："
+            f"俯仰 {math.degrees(joints['waist_pitch_Link']):+.2f}°，示教 {math.degrees(ref_q['waist_pitch_Link']):+.2f}°，"
+            f"偏差 {math.degrees(bias_pitch):+.2f}°；"
+            f"偏航 {math.degrees(joints['waist_yaw_Link']):+.2f}°，示教 {math.degrees(ref_q['waist_yaw_Link']):+.2f}°，"
+            f"偏差 {math.degrees(bias_yaw):+.2f}°）"
+        )
+        rows, note = retarget(here["stop"], stops[here["stop"]], here["measured"], layer, remapper, bases, torso_of)
+        if not rows:
+            log.warning(note)
+            return
+        text, path, valid = finish(
+            here["stop"], here["measured"], rows,
+            f"{note}; {here['source']}; {here['check']}; 腰部反馈重算",
+            here["source"] + "+waist", args.out_dir, node, args.verify,
+        )
+        pub.publish(String(data=text))
+        joints_pub.publish(String(data=json.dumps({
+            "ok": all(r["ok"] for r in rows), "stop": here["stop"], "source": "waist_feedback",
+            "waist_bias_deg": [round(math.degrees(bias_pitch), 3), round(math.degrees(bias_yaw), 3)],
+            "reference_pose": ref_pose[0],
+            "sim_yaml": str(path) if path else "", "sim_valid": valid,
+            "poses": [{"name": r["name"], "ok": r["ok"], "why": r["why"],
+                       "deg": [round(r["joints"]["linear_Link"], 4)]
+                       + [round(math.degrees(r["joints"][n]), 2) for n in TORSO[1:] + ARM]} for r in rows],
+        }, ensure_ascii=False)))
+
     def tick():
         pending = state["pending"]
         if pending is not None and time.monotonic() - pending["since"] > args.localize_timeout:
@@ -556,11 +636,18 @@ def live(stops, layer, args, ros_args):
         if state["done"]:
             raise SystemExit
 
+    from sensor_msgs.msg import JointState
+
     node.create_subscription(String, "/apriltag/nav_status", on_nav, 10)
     node.create_subscription(String, "/apriltag/stop_pose", on_stop_pose, 10)
+    node.create_subscription(JointState, "/joint_states", on_joints, 10)
+    node.create_subscription(String, "/retarget_stack/recompute", on_recompute, 10)
     node.create_timer(0.5, tick)
-    log.info("等待导航到站 (/apriltag/nav_status arrived) 或 /apriltag/stop_pose；到位检查 "
-             f"{args.max_offset_mm:.0f} mm / {args.max_yaw_deg:.1f} deg" + ("；仿真校验开启" if args.verify else ""))
+    log.info("等待导航到站 (/apriltag/nav_status arrived)"
+             + ("，直接用导航估计" if args.no_localize else "，到站后请求精定位")
+             + f"；到位检查 {args.max_offset_mm:.0f} mm / {args.max_yaw_deg:.1f} deg"
+             + "；腰执行完后发 /retarget_stack/recompute 按反馈重算手臂"
+             + ("；仿真校验开启" if args.verify else ""))
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, SystemExit):

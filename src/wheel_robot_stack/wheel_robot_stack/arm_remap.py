@@ -105,17 +105,22 @@ class Remapper:
         self.limits = {n: (JOINT_LIMITS[int(n[4])][0] + math.radians(1.0), JOINT_LIMITS[int(n[4])][1] - math.radians(1.0))
                        for n in ARM}
 
-    def remap(self, joints, reference, measured):
+    def remap(self, joints, reference, measured, torso=None):
         """New joints (dict) keeping the cup's world pose when base_link moves reference -> measured.
 
+        ``torso`` locks linear_Link / waist pitch / waist yaw (radians) to the values the
+        body actually reached. The cup target stays the taught joints at ``reference``.
         Returns (values, problem): problem is "" when it is fine.
         """
         preset = {n: float(joints[n]) for n in GROUP}
         cup = self.chain.fk(preset, chassis_transform(*reference))
+        seed = dict(preset)
+        if torso:
+            seed.update({n: float(torso[n]) for n in TORSO if n in torso})
         now = chassis_transform(*measured)
-        values = self.chain.solve(cup, preset, now, ARM, prefer=preset, limits=self.limits, iterations=200, pull=0.05)
+        values = self.chain.solve(cup, seed, now, ARM, prefer=seed, limits=self.limits, iterations=200, pull=0.05)
         if values is None:
-            return preset, "no IK solution near the preset posture"
+            return seed, "no IK solution near the preset posture"
         check = self.chain.fk(values, now)
         position = float(np.linalg.norm(check[:3, 3] - cup[:3, 3]))
         if position > 5e-4:
