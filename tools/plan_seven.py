@@ -26,6 +26,15 @@ joint keeps MIN_MARGIN_DEG from its limit.
 
     python3 tools/plan_seven.py                                 # table + config/seven_place_poses.yaml
     python3 tools/plan_seven.py --states retarget_out/seven      # also one pose_check file per carton
+    python3 tools/plan_seven.py --layout v2 --states retarget_out/seven_v2   # the packed photo layout
+
+--layout v2 is the second photo: the strip of three runs along the west (-x)
+edge, 400 mm into the pallet, and the 2 x 2 block is packed with GAP between
+its cartons too (no hole in its middle), centred on the pallet in y. Cartons go
+down strip far -> near, then the block's far pair (inner, outer), then its near
+pair. Only the 1.04 m across x is wider than the pallet: 2 cm past the west and
+east edges; in y everything stays on the pallet (strip 0.94 m, block 0.82 m).
+Its files are config/seven_v2_place_poses.yaml and seven_v2_layer<N>_place_poses.yaml.
     tools/pose_check.sh retarget_out/seven/L1_03_*.yaml --view
 """
 
@@ -61,11 +70,17 @@ TURN_MARGIN = 0.02
 DESCENT_NAMES = ["放置下降1", "放置下降2"]
 
 
-def pattern(rotation_deg):
-    """[(name, (x, y), rotated)] for one layer; rotation 0 = strip along the -y edge.
+LAYOUTS = {"v1": "seven", "v2": "seven_v2"}  # layout -> file prefix
+V2_ROTATION = 270  # the photo: strip along the west edge
 
-    rotated = the 400 mm side along world y. Placing order: the strip, then the
-    block's inner row, then its outer row.
+
+def pattern(rotation_deg, layout="v1"):
+    """[(name, (x, y), rotated)] for one layer, in placing order; rotation 0 = strip along the -y edge.
+
+    rotated = the 400 mm side along world y. v1 places the strip, then the
+    block's inner row, then its outer row, the block pushed out to the side edges.
+    v2 packs the block (GAP between all cartons) and, turned V2_ROTATION, places
+    the strip far -> near, then the block's far pair, then its near pair.
     """
     depth = CARTON[0] + GAP + CARTON[1] + GAP + CARTON[1]
     y0 = -depth / 2.0
@@ -73,10 +88,17 @@ def pattern(rotation_deg):
     inner_y = y0 + CARTON[0] + GAP + CARTON[1] / 2.0
     outer_y = inner_y + CARTON[1] + GAP
     pitch = CARTON[1] + GAP
-    block_x = 0.5 - CARTON[0] / 2.0  # block cartons flush with the pallet's side edges
-    cells = [("strip_L", (-pitch, strip_y), True), ("strip_M", (0.0, strip_y), True), ("strip_R", (pitch, strip_y), True),
-             ("inner_L", (-block_x, inner_y), False), ("inner_R", (block_x, inner_y), False),
-             ("outer_L", (-block_x, outer_y), False), ("outer_R", (block_x, outer_y), False)]
+    if layout == "v2":
+        block_x = (CARTON[0] + GAP) / 2.0  # packed, centred
+        cells = [("strip_far", (-pitch, strip_y), True), ("strip_mid", (0.0, strip_y), True),
+                 ("strip_near", (pitch, strip_y), True),
+                 ("block_far_in", (-block_x, inner_y), False), ("block_far_out", (-block_x, outer_y), False),
+                 ("block_near_in", (block_x, inner_y), False), ("block_near_out", (block_x, outer_y), False)]
+    else:
+        block_x = 0.5 - CARTON[0] / 2.0  # block cartons flush with the pallet's side edges
+        cells = [("strip_L", (-pitch, strip_y), True), ("strip_M", (0.0, strip_y), True), ("strip_R", (pitch, strip_y), True),
+                 ("inner_L", (-block_x, inner_y), False), ("inner_R", (block_x, inner_y), False),
+                 ("outer_L", (-block_x, outer_y), False), ("outer_R", (block_x, outer_y), False)]
     a = math.radians(rotation_deg)
     c, s = round(math.cos(a)), round(math.sin(a))
     turned = rotation_deg % 180 != 0
@@ -211,9 +233,16 @@ def main():
     parser.add_argument("--layers", type=int, default=3, help="layers to plan")
     parser.add_argument("--interlock", action="store_true", help="turn even layers 90 deg (default: same pattern on every layer)")
     parser.add_argument("--rotation", type=int, default=-1, help="layer-1 pattern rotation (0/90/180/270; default: best)")
-    parser.add_argument("--yaml", default=str(base.ROOT / "src/wheel_robot_stack/config/seven_place_poses.yaml"))
+    parser.add_argument("--layout", choices=sorted(LAYOUTS), default="v1",
+                        help="v1: first photos (block split to the side edges); v2: packed, strip along the west edge")
+    parser.add_argument("--yaml", default="", help="default config/<seven|seven_v2>_place_poses.yaml")
     parser.add_argument("--states", default="", help="also write one pose_check state file per carton here")
     args = parser.parse_args()
+    prefix = LAYOUTS[args.layout]
+    if not args.yaml:
+        args.yaml = str(base.ROOT / f"src/wheel_robot_stack/config/{prefix}_place_poses.yaml")
+    if args.layout == "v2" and args.rotation < 0:
+        args.rotation = V2_ROTATION
     planner = Planner(args.map)
 
     def score(rows):
@@ -228,14 +257,14 @@ def main():
         for layer in range(1, args.layers + 1):
             r = rot if (layer % 2 or not args.interlock) else (rot + 90) % 360
             rows = []
-            for n, c, rotated in pattern(r):
+            for n, c, rotated in pattern(r, args.layout):
                 rows.append(planner.plan_box(n, c, rotated, layer, [x["park"] for x in rows if x["ok"]]))
             # a stop used twice: move one of its cartons to a free stop if it has one
             for park in {x["park"] for x in rows if x["ok"]}:
                 sharing = [i for i, x in enumerate(rows) if x["ok"] and x["park"] == park]
                 for i in sharing[:-1] if len(sharing) > 1 else []:
                     taken = {x["park"] for j, x in enumerate(rows) if x["ok"] and j != i}
-                    n, c, rotated = pattern(r)[i]
+                    n, c, rotated = pattern(r, args.layout)[i]
                     alt = planner._plan_box(n, c, rotated, layer, taken)
                     if alt["ok"]:
                         rows[i] = alt
@@ -287,13 +316,14 @@ def main():
             })
         below = below + rows
     Path(args.yaml).write_text(yaml.safe_dump(
-        {"pattern": "seven per layer: strip of 3 + 2x2 block, "
+        {"pattern": f"seven per layer ({args.layout}): strip of 3 + 2x2 block"
+                    + (" packed" if args.layout == "v2" else "") + ", "
                     + ("turned 90 deg on even layers" if args.interlock else "same on every layer (column stack)"),
-         "layer1_rotation_deg": rot, "boxes": out}, allow_unicode=True, sort_keys=False))
+         "layout": args.layout, "layer1_rotation_deg": rot, "boxes": out}, allow_unicode=True, sort_keys=False))
     print(f"wrote {args.yaml}")
     # one file per layer in plan_layer1_places' format (park -> poses), for retarget_stack --layer
     for layer in sorted({b["layer"] for b in out}):
-        path = Path(args.yaml).with_name(f"seven_layer{layer}_place_poses.yaml")
+        path = Path(args.yaml).with_name(f"{prefix}_layer{layer}_place_poses.yaml")
         slots = [{"slot": b["order"], "name": b["name"], "park": b["park"], "dock": b["dock"], "carton": b["carton"],
                   "torso": b["torso"], "poses": b["poses"]} for b in out if b["layer"] == layer]
         path.write_text(yaml.safe_dump({"layer": layer, "slots": slots}, allow_unicode=True, sort_keys=False))

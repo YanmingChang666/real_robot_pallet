@@ -18,6 +18,7 @@ first failure and prints the --start to resume from.
     tools/seven_run.sh                              # all 3 layers, Enter after each pick / place
     tools/seven_run.sh --start 2-1                  # from layer 2, carton 1
     tools/seven_run.sh --layers 1 --done-topic /arm_done
+    tools/seven_run.sh --plan src/wheel_robot_stack/config/seven_v2_place_poses.yaml   # the v2 layout
 
 Run no other retarget_stack at the same time (it would answer the same arrival
 with the wrong layer's joints).
@@ -47,6 +48,12 @@ def plan(path, layers, start):
     return out
 
 
+def layer_file(plan_path, layer):
+    """seven_place_poses.yaml -> seven_layer<N>_place_poses.yaml (seven_v2_... -> seven_v2_layer<N>_...)."""
+    p = Path(plan_path)
+    return p.with_name(p.name.replace("_place_poses", f"_layer{layer}_place_poses"))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--plan", default=str(CONFIG / "seven_place_poses.yaml"))
@@ -59,6 +66,8 @@ def main():
     parser.add_argument("--nav-timeout", type=float, default=300.0)
     parser.add_argument("--retarget-timeout", type=float, default=90.0)
     args = parser.parse_args()
+    args.plan = str(Path(args.plan).resolve())
+    again = "tools/seven_run.sh" + ("" if Path(args.plan) == CONFIG / "seven_place_poses.yaml" else f" --plan {args.plan}")
     boxes = plan(args.plan, {int(v) for v in args.layers.split(",")}, args.start)
     steps = []
     for b in boxes:
@@ -121,9 +130,8 @@ def main():
             print(f"\n[{k}/{len(steps)}] {text}", flush=True)
             proc = None
             if args.retarget:
-                layer_file = CONFIG / f"seven_layer{b['layer']}_place_poses.yaml"
                 proc = subprocess.Popen(["ros2", "run", "wheel_robot_stack", "retarget_stack", "--once",
-                                         "--layer", str(layer_file), "--out-dir", str(ROOT / "retarget_out")],
+                                         "--layer", str(layer_file(args.plan, b["layer"])), "--out-dir", str(ROOT / "retarget_out")],
                                         cwd=str(ROOT))
                 time.sleep(3.0)  # let it subscribe to nav_status before the goal goes out
             while not events.empty():
@@ -132,7 +140,7 @@ def main():
             event = wait_for("nav", nav_result, args.nav_timeout)
             if event is None or event.get("event") != "arrived":
                 why = "no answer" if event is None else event.get("reason", "failed")
-                print(f"导航到 {goal} 失败: {why}；继续: tools/seven_run.sh --start {b['layer']}-{b['order']}")
+                print(f"导航到 {goal} 失败: {why}；继续: {again} --start {b['layer']}-{b['order']}")
                 return 2
             print(f"  到达 {goal}", flush=True)
             if proc is not None:
@@ -150,7 +158,7 @@ def main():
             else:
                 answer = input("  机械臂完成后按 Enter 继续 (q 退出): ")
                 if answer.strip().lower() == "q":
-                    print(f"继续: tools/seven_run.sh --start {b['layer']}-{b['order']}")
+                    print(f"继续: {again} --start {b['layer']}-{b['order']}")
                     return 0
         print("\n3 层完成" if len(boxes) == 21 else "\n完成")
         return 0
