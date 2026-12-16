@@ -40,6 +40,7 @@ def main():
     args = parser.parse_args()
 
     import rclpy
+    import rclpy.executors
     from nav_msgs.msg import Odometry
     from sensor_msgs.msg import JointState
     from std_msgs.msg import Int32, String
@@ -76,7 +77,10 @@ def main():
     node.create_subscription(JointState, "/joint_states", on_joints, 20)
     node.create_subscription(Odometry, "/apriltag/odom", on_odom, 10)
     node.create_subscription(Int32, "stack_box_ready", on_ready, 10)
-    threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()
+    executor = rclpy.executors.SingleThreadedExecutor()
+    executor.add_node(node)
+    spinner = threading.Thread(target=executor.spin, daemon=True)
+    spinner.start()
 
     time.sleep(1.5)
     if node.count_subscribers("/left_arm_states/goto") == 0:
@@ -156,6 +160,9 @@ def main():
         pass
     finally:
         log.close()
+        executor.shutdown()
+        spinner.join(timeout=2.0)
+        node.destroy_node()
         rclpy.try_shutdown()
     ok = sum(1 for r in results if r[2])
     print(f"\n{ok}/{len(results)} states reached; log {log_path}")

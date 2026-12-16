@@ -16,5 +16,7 @@ source /opt/ros/humble/setup.bash
 set -u
 export ROS_DOMAIN_ID="${POSE_CHECK_DOMAIN:-77}"   # its own domain: does not reach a robot or a running simulation
 export PYTHONPATH="$ROOT/src/wheel_robot_stack:$ROOT/src/wheel_robot_nav${PYTHONPATH:+:$PYTHONPATH}"
+# ~/.local numpy 1.26 breaks the ROS message extensions built for the system numpy 1.21
+export PYTHONNOUSERSITE=1
 cd "$ROOT"
 exec python3 -m wheel_robot_stack.pose_check "$@"

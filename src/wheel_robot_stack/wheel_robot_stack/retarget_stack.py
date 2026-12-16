@@ -26,7 +26,21 @@ re-solve that stop's poses. Without an answer in ``--localize-timeout`` s the
 navigator's estimate is used and said so (``--no-fallback``: no joints).
 A stop_pose requested by hand is handled the same way.
 
+Cartesian values, all in the real ``left_arm_base`` of that pose's torso (the
+base moves with the lift and the waist, so they are given per pose):
+
+* ``cup``: the suction-cup contact point (URDF ``suction_tcp_L``, the cup face;
+  its z axis points out of the cup, down onto the carton), xyz m + rpy deg + quaternion;
+* ``carton``: the carton the stop works on - at ``pickup`` the one on the stand,
+  at a park the slot of the layer file - its centre and the centre of its top
+  face (where the cup seals), plus its size along the world axes.
+
+The world-fixed poses give the cup where the plan wants it, for the measured
+chassis; the joints are kept next to them. ``--all`` writes them for every
+stop of the layer file (and pickup) at the nominal stop pose, without driving.
+
 Out: the text on ``/retarget_stack/poses``, JSON on ``/retarget_stack/joints``,
+a CSV of the Cartesian values and joints per pose (``<stop>_<time>_cartesian.csv``),
 and a state file for the simulation in ``--out-dir`` (retarget_out/), in the
 format of wheel_robot_moveit's left_arm_states, each state with ``base`` = the
 measured chassis pose. ``--verify`` checks every pose for collisions and limits
@@ -105,19 +119,78 @@ PICK_STOP = "pickup"
 PLACE_STOP = "park_west_1"  # where the built-in place poses were taught
 
 
+class LayerPoses(dict):
+    """{park name: [pose tuple, ...]}; ``cartons``: {park name: {"centre", "size", "bottom"}} (world, m)."""
+
+    cartons = None
+
+
 def load_layer(path):
-    """{park name: [(name, lift, pitch_deg, yaw_deg, (J1..J7 deg)), ...]} from plan_layer1_places's YAML."""
+    """{park name: [(name, lift, pitch_deg, yaw_deg, (J1..J7 deg)), ...]} from a planner's layer YAML.
+
+    plan_layer1_places, plan_ring8 and plan_seven (seven_layerN_place_poses.yaml) files all work;
+    the carton of each park (when the file has it) is kept in ``.cartons``.
+    """
     import yaml
 
     with open(path, encoding="utf-8") as handle:
         data = yaml.safe_load(handle) or {}
-    out = {}
+    out = LayerPoses()
+    out.cartons = {}
     for slot in data.get("slots", []):
         poses = []
         for name, values in slot["poses"].items():
             poses.append((name, float(values[0]), float(values[1]), float(values[2]), tuple(float(v) for v in values[3:])))
         out[slot["park"]] = poses
+        carton = slot.get("carton")
+        if carton:
+            out.cartons[slot["park"]] = {"centre": [float(v) for v in carton["centre"][:2]],
+                                         "size": [float(v) for v in carton["size"]],
+                                         "bottom": float(carton.get("bottom_z_above_riser", 0.0))}
+        elif "slot_centre" in slot:  # plan_layer1_places: the 11-box pattern, edge cartons 300 x 400
+            yaw = float(slot.get("cup_heading_deg", {}).get("world", 0.0))
+            size = [0.30, 0.40, 0.10] if abs(math.sin(math.radians(yaw))) < 0.5 else [0.40, 0.30, 0.10]
+            out.cartons[slot["park"]] = {"centre": [float(v) for v in slot["slot_centre"]], "size": size, "bottom": 0.0}
     return out
+
+
+_CELL = {}
+
+
+def cell_of(map_path=None):
+    """The tile map's ``cell`` (stand, riser, ...), read once."""
+    import json
+
+    path = map_path or default_map()
+    if path not in _CELL:
+        with open(path, encoding="utf-8") as handle:
+            _CELL[path] = json.load(handle)["cell"]
+    return _CELL[path]
+
+
+def carton_at(stop, layer=None, cell=None):
+    """World 4x4 of the carton's centre (axes along the world) and its size, or (None, None).
+
+    pickup: the carton on the stand (400 mm along x); a park: its slot in the layer file.
+    """
+    cell = cell or cell_of()
+    if stop == PICK_STOP:
+        sx, sy = cell["stand_xy"]
+        size = [0.40, 0.30, 0.10]
+        z = float(cell["stand_size"][2]) + size[2] / 2.0
+        return _translation(sx, sy, z), size
+    carton = (getattr(layer, "cartons", None) or {}).get(stop)
+    if not carton:
+        return None, None
+    size = carton["size"]
+    z = float(cell["riser"]["top_z"]) + carton["bottom"] + size[2] / 2.0
+    return _translation(carton["centre"][0], carton["centre"][1], z), size
+
+
+def _translation(x, y, z):
+    T = np.eye(4)
+    T[:3, 3] = (x, y, z)
+    return T
 
 
 def poses_at(stop, layer=None):
@@ -144,6 +217,7 @@ def retarget(stop, reference, measured, layer=None, remapper=None, bases=None):
     remapper = remapper or Remapper()
     bases = bases or ArmBases()
     poses, note = poses_at(stop, layer)
+    carton, size = carton_at(stop, layer)
     rows = []
     for pose, world_fixed in poses:
         preset = joints_of(pose)
@@ -155,8 +229,16 @@ def retarget(stop, reference, measured, layer=None, remapper=None, bases=None):
             solved, problem = preset, ""
             cup = remapper.chain.fk(preset, chassis_transform(*measured))
         torso = {n: solved[n] for n in TORSO}
-        local = np.linalg.inv(bases.pose("L", measured, torso)) @ cup
+        to_base = np.linalg.inv(bases.pose("L", measured, torso))
+        local = to_base @ cup
+        box = None
+        if carton is not None:
+            top = carton.copy()
+            top[2, 3] += size[2] / 2.0
+            box = {"centre": describe(to_base @ carton), "top_contact": describe(to_base @ top)["xyz"],
+                   "size": [round(v, 4) for v in size]}
         rows.append({
+            "carton": box,
             "name": pose[0],
             "ok": problem == "",
             "why": problem,
@@ -182,7 +264,11 @@ def render(stop, measured, rows, note=""):
             tag = ""
         else:
             tag = f"  # 保持示教关节：{row['why']}"
-        lines.append(f"{row['name']}   xyz ({x:.4f}, {y:.4f}, {z:.4f})  rpy ({roll:.2f}, {pitch:.2f}, {yaw:.2f})")
+        lines.append(f"{row['name']}   吸盘 xyz ({x:.4f}, {y:.4f}, {z:.4f})  rpy ({roll:.2f}, {pitch:.2f}, {yaw:.2f})")
+        if row.get("carton"):
+            bx, by, bz = row["carton"]["centre"]["xyz"]
+            tx, ty, tz = row["carton"]["top_contact"]
+            lines.append(f"  箱子 中心 ({bx:.4f}, {by:.4f}, {bz:.4f})  顶面吸附点 ({tx:.4f}, {ty:.4f}, {tz:.4f})")
         lines.append(f"  StackingPose(\"{row['name']}\", {_fmt(row['joints'])}),{tag}")
         lines.append("")
     return "\n".join(lines)
@@ -226,6 +312,45 @@ def sim_states(stop, measured, rows, source):
             entry["suction"] = SUCTION[row["name"]]
         states.append(entry)
     return {"joint_names": list(GROUP), "source": source, "stop": stop, "states": states}
+
+
+CSV_FIELDS = (
+    ["stop", "pose", "sim_name", "ok", "world_fixed", "chassis_x", "chassis_y", "chassis_yaw_deg",
+     "cup_x", "cup_y", "cup_z", "cup_roll_deg", "cup_pitch_deg", "cup_yaw_deg", "cup_qx", "cup_qy", "cup_qz", "cup_qw",
+     "carton_x", "carton_y", "carton_z", "carton_roll_deg", "carton_pitch_deg", "carton_yaw_deg",
+     "carton_top_x", "carton_top_y", "carton_top_z", "carton_size_x", "carton_size_y", "carton_size_z",
+     "lift_m", "waist_pitch_deg", "waist_yaw_deg"] + [f"J{i}_deg" for i in range(1, 8)]
+)
+
+
+def cartesian_rows(stop, measured, rows):
+    """One flat dict per pose (CSV_FIELDS): cup and carton in left_arm_base (m, deg), torso and arm joints."""
+    out = []
+    for row in rows:
+        cup = row["in_arm_base"]
+        box = row.get("carton") or {}
+        centre = box.get("centre") or {"xyz": [""] * 3, "rpy_deg": [""] * 3}
+        q = row["joints"]
+        values = [stop, row["name"], SIM_NAMES.get(row["name"], row["name"]), row["ok"], row["world_fixed"],
+                  round(measured[0], 4), round(measured[1], 4), round(math.degrees(measured[2]), 3),
+                  *cup["xyz"], *cup["rpy_deg"], *cup["quat_xyzw"],
+                  *centre["xyz"], *centre["rpy_deg"], *(box.get("top_contact") or [""] * 3), *(box.get("size") or [""] * 3),
+                  round(q["linear_Link"], 4), round(math.degrees(q["waist_pitch_Link"]), 3),
+                  round(math.degrees(q["waist_yaw_Link"]), 3)] + [round(math.degrees(q[n]), 3) for n in ARM]
+        out.append(dict(zip(CSV_FIELDS, values)))
+    return out
+
+
+def write_cartesian_csv(path, table):
+    import csv
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        writer.writerows(table)
+    return path
 
 
 def write_sim_yaml(path, data):
@@ -306,6 +431,9 @@ def finish(stop, measured, rows, note, source, out_dir, node=None, verify=False)
         name = f"{stop}_{time.strftime('%Y%m%d_%H%M%S')}.yaml"
         path = write_sim_yaml(Path(out_dir) / name, sim_states(stop, measured, rows, source))
         print(f"仿真状态文件: {path}")
+        table = write_cartesian_csv(Path(out_dir) / name.replace(".yaml", "_cartesian.csv"),
+                                    cartesian_rows(stop, measured, rows))
+        print(f"笛卡尔值 (left_arm_base) + 关节: {table}")
         print(f"  仿真中验证: ros2 run wheel_robot_stack left_arm_states --ros-args -p states_file:={path.resolve()}")
     print(f"  离线复算: ros2 run wheel_robot_stack retarget_stack --stop {stop} "
           f"--measured={measured[0]:.4f},{measured[1]:.4f},{math.degrees(measured[2]):.3f} --verify", flush=True)
@@ -357,6 +485,7 @@ def live(stops, layer, args, ros_args):
             "sim_yaml": str(path) if path else "", "sim_valid": valid,
             "poses": [{"name": r["name"], "sim_name": SIM_NAMES.get(r["name"], r["name"]), "ok": r["ok"], "why": r["why"],
                        "world_fixed": r["world_fixed"],
+                       "cup_in_arm_base": r["in_arm_base"], "carton_in_arm_base": r.get("carton"),
                        "deg": [round(r["joints"]["linear_Link"], 4)]
                        + [round(math.degrees(r["joints"][n]), 2) for n in TORSO[1:] + ARM]} for r in rows],
         }, ensure_ascii=False)))
@@ -459,10 +588,14 @@ def main(argv=None):
     parser.add_argument("--no-fallback", dest="fallback_estimate", action="store_false",
                         help="no joints when stop_localize fails or does not answer")
     parser.add_argument("--once", action="store_true", help="one stop, then exit")
+    parser.add_argument("--all", action="store_true",
+                        help="every stop of the layer file (and pickup) at its nominal pose: print and write one CSV")
     args, ros_args = parser.parse_known_args(argv)
     stops = stop_lookup(args.map or default_map())
     layer_path = args.layer or _default_layer()
     layer = load_layer(layer_path) if layer_path else None
+    if args.all:
+        return write_all(stops, layer, layer_path, args.out_dir)
     if not args.measured and not args.offset:
         return live(stops, layer, args, ros_args)
     stop = args.stop or PICK_STOP
@@ -483,6 +616,21 @@ def main(argv=None):
         parser.error(note)
     _text, _path, valid = finish(stop, measured, rows, f"{note}; 到位 {check}", "offline", args.out_dir, verify=args.verify)
     return 0 if all(r["ok"] for r in rows) and valid else 2
+
+
+def write_all(stops, layer, layer_path, out_dir):
+    """Cup / carton / joints of every stop in the layer file (and pickup), chassis exactly on the stop."""
+    remapper, bases = Remapper(), ArmBases()
+    table, ok = [], True
+    for stop in [PICK_STOP] + list(layer or {}):
+        rows, note = retarget(stop, stops[stop], stops[stop], layer, remapper, bases)
+        print(render(stop, stops[stop], rows, note), flush=True)
+        table += cartesian_rows(stop, stops[stop], rows)
+        ok = ok and all(r["ok"] for r in rows)
+    name = (Path(layer_path).stem if layer_path else "builtin") + "_cartesian.csv"
+    path = write_cartesian_csv(Path(out_dir or ".") / name, table)
+    print(f"笛卡尔值 (left_arm_base) + 关节, {len(table)} 行: {path}")
+    return 0 if ok else 2
 
 
 def _default_layer():

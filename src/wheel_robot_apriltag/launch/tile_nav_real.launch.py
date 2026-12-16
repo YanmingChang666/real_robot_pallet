@@ -56,6 +56,11 @@ def generate_launch_description():
             # Drive: pull drift off a leg back while driving; corner tolerance (m).
             DeclareLaunchArgument("cross_track_gain", default_value="1.0"),
             DeclareLaunchArgument("leg_pos_tol", default_value="0.03"),
+            # Smooth travel: blended tag + odometry pose, braking profile, no
+            # cross-track sign flips. smooth_drive:=false = the old drive law.
+            # travel_speed 0 = manual_max_linear (0.15 m/s).
+            DeclareLaunchArgument("smooth_drive", default_value="true"),
+            DeclareLaunchArgument("travel_speed", default_value="0.0"),
             # The swerve bridge writes SetMotorCmd and fights ManualMoveCmd.
             DeclareLaunchArgument("bridge", default_value="false"),
             DeclareLaunchArgument("manual_move", default_value="true"),
@@ -128,6 +133,8 @@ def generate_launch_description():
                         "avoid_sheets": ParameterValue(LaunchConfiguration("avoid_sheets"), value_type=bool),
                         "cross_track_gain": ParameterValue(LaunchConfiguration("cross_track_gain"), value_type=float),
                         "leg_pos_tol": ParameterValue(LaunchConfiguration("leg_pos_tol"), value_type=float),
+                        "smooth_drive": ParameterValue(LaunchConfiguration("smooth_drive"), value_type=bool),
+                        "travel_speed": ParameterValue(LaunchConfiguration("travel_speed"), value_type=float),
                         "serve": ParameterValue(
                             LaunchConfiguration("serve"), value_type=bool
                         ),

@@ -9,7 +9,7 @@ setup(
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + package_name]),
         ("share/" + package_name, ["package.xml"]),
-        ("share/" + package_name + "/config", ["config/wheel_robot_arm.urdf", "config/left_arm_states.yaml", "config/left_arm_states_demo_slot0.yaml", "config/layer1_place_poses.yaml", "config/pose_check.rviz"]),
+        ("share/" + package_name + "/config", ["config/wheel_robot_arm.urdf", "config/left_arm_states.yaml", "config/left_arm_states_demo_slot0.yaml", "config/layer1_place_poses.yaml", "config/ring8_place_poses.yaml", "config/seven_place_poses.yaml", "config/seven_layer1_place_poses.yaml", "config/seven_layer2_place_poses.yaml", "config/seven_layer3_place_poses.yaml", "config/pose_check.rviz"]),
     ],
     install_requires=["setuptools"],
     zip_safe=True,

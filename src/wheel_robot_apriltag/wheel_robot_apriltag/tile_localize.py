@@ -13,7 +13,11 @@ Inputs
 
 Outputs
 * ``/apriltag/odom`` (``world`` -> ``base_link``) at the odometry rate, with
-  the filter's covariance. This is the pose the navigator drives on.
+  the filter's covariance. It jumps by a few mm at each accepted tag fix.
+* ``/apriltag/odom_smooth``: the same fused pose with each tag correction
+  fed in at a bounded rate (``smooth_rate_cm_s``, ``smooth_rate_deg_s``) on
+  top of the wheel odometry, so it has no jumps. The navigator drives its
+  travel legs on it and the final fine positioning on ``/apriltag/odom``.
 * TF ``world`` -> ``odom`` (the correction), and with ``publish_odom_tf``
   also ``odom`` -> ``base_link`` (else ``wheel_odometry`` publishes it).
 * TF ``world`` -> ``pallet``: the pallet centre on the floor, yaw along the
@@ -87,6 +91,7 @@ from wheel_robot_apriltag.tag_fusion import (
     tag_in_world,
     wrap,
 )
+from wheel_robot_apriltag.smooth_drive import CorrectionBlender
 from wheel_robot_apriltag.tile_map import TileMap
 
 
@@ -171,6 +176,14 @@ class TileLocalize(Node):
         self.declare_parameter("d435_camera_yaml", "")
         self.declare_parameter("odom_frame", "odom")
         self.declare_parameter("base_frame", "base_link")
+        # /apriltag/odom_smooth: how fast a tag correction may move the pose (on
+        # top of the wheel motion), its time constant, and the gap beyond which
+        # it jumps instead (re-localization).
+        self.declare_parameter("smooth_rate_cm_s", 2.0)
+        self.declare_parameter("smooth_rate_deg_s", 1.0)
+        self.declare_parameter("smooth_tau", 0.3)
+        self.declare_parameter("smooth_snap_cm", 20.0)
+        self.declare_parameter("smooth_snap_deg", 8.0)
 
         path = str(self.get_parameter("map_path").value) or None
         self.map = TileMap(path)
@@ -240,6 +253,14 @@ class TileLocalize(Node):
         self.init_text = str(self.get_parameter("init").value).strip()
 
         self.odom_pub = self.create_publisher(Odometry, "apriltag/odom", 10)
+        self.smooth_pub = self.create_publisher(Odometry, "apriltag/odom_smooth", 10)
+        self.blender = CorrectionBlender(
+            rate_xy=float(self.get_parameter("smooth_rate_cm_s").value) / 100.0,
+            rate_yaw=math.radians(float(self.get_parameter("smooth_rate_deg_s").value)),
+            tau=float(self.get_parameter("smooth_tau").value),
+            snap_xy=float(self.get_parameter("smooth_snap_cm").value) / 100.0,
+            snap_yaw=math.radians(float(self.get_parameter("smooth_snap_deg").value)),
+        )
         self.fix_pub = self.create_publisher(PoseWithCovarianceStamped, "apriltag/tag_fix", 10)
         self.status_pub = self.create_publisher(String, "apriltag/status", 10)
         self.pallet_pub = self.create_publisher(PoseStamped, "apriltag/pallet", 10)
@@ -696,6 +717,12 @@ class TileLocalize(Node):
         out.pose.covariance[35] = float(P[2, 2])
         out.twist.twist = twist
         self.odom_pub.publish(out)
+        smooth = self.blender.update(self.filter.C, odom_pose, _stamp_seconds(stamp))
+        out.pose.pose.position.x = smooth[0]
+        out.pose.pose.position.y = smooth[1]
+        out.pose.pose.orientation.z = math.sin(smooth[2] / 2.0)
+        out.pose.pose.orientation.w = math.cos(smooth[2] / 2.0)
+        self.smooth_pub.publish(out)
         if not bool(self.get_parameter("publish_tf").value):
             return
         if str(self.get_parameter("tf_stamp").value) == "now":

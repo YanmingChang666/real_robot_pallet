@@ -61,6 +61,13 @@ class AprilTagNavigate(Node):
         self.declare_parameter("direction_check_deg", 60.0)
         self.declare_parameter("direction_check_s", 1.5)
         self.pose_history = collections.deque(maxlen=200)
+        # Two poses from the localizer: /apriltag/odom (jumps a few mm at each
+        # tag fix) and /apriltag/odom_smooth (the same fusion, corrections fed
+        # in at a bounded rate). use_smooth picks the one self.pose follows; a
+        # subclass sets it per leg. Without odom_smooth the raw pose is used.
+        self.use_smooth = False
+        self.raw = None  # (pose, monotonic time)
+        self.smooth = None
         # Set by a caller for a waypoint the route only passes through: return
         # as soon as it is reached, without stopping and settling there.
         self.pass_through = False
@@ -85,14 +92,37 @@ class AprilTagNavigate(Node):
         self.goal_pub = self.create_publisher(PoseStamped, "apriltag/goal", 10)
         self.arrived_pub = self.create_publisher(PoseStamped, "apriltag/arrived", 10)
         self.create_subscription(Odometry, "apriltag/odom", self._on_odom, 10)
+        self.create_subscription(Odometry, "apriltag/odom_smooth", self._on_smooth, 10)
         self.create_subscription(JointState, "isaac_joint_states", self._on_wheels, 10)
 
     def _on_odom(self, msg):
-        quat = msg.pose.pose.orientation
-        yaw = math.atan2(2.0 * quat.w * quat.z, 1.0 - 2.0 * quat.z * quat.z)
-        self.pose = (msg.pose.pose.position.x, msg.pose.pose.position.y, yaw)
+        self.raw = (_pose_of(msg), time.monotonic())
+        if not self._smooth_selected():
+            self._take_pose(self.raw[0])
+
+    def _on_smooth(self, msg):
+        self.smooth = (_pose_of(msg), time.monotonic())
+        if self._smooth_selected():
+            self._take_pose(self.smooth[0])
+
+    def _smooth_selected(self):
+        return self.use_smooth and self.smooth is not None and time.monotonic() - self.smooth[1] < 0.3
+
+    def _take_pose(self, pose):
+        self.pose = pose
         self.pose_time = self.get_clock().now()
-        self.pose_history.append((time.monotonic(), self.pose))
+        self.pose_history.append((time.monotonic(), pose))
+
+    def select_pose(self, smooth):
+        """Drive on the smooth pose (travel) or the raw one (fine positioning)."""
+        if smooth == self.use_smooth:
+            return
+        self.use_smooth = smooth
+        source = self.smooth if self._smooth_selected() else self.raw
+        if source is not None:
+            # Velocities from pose_history across the switch would see the gap.
+            self.pose_history.clear()
+            self._take_pose(source[0])
 
     def _measured_body_velocity(self, window=0.6):
         """Chassis velocity in base_link over the last ``window`` s of the pose, or None."""
@@ -260,7 +290,10 @@ class AprilTagNavigate(Node):
             return False
         distance = math.hypot(x - self.pose[0], y - self.pose[1])
         yaw_error = abs(wrap(yaw - self.pose[2]))
-        budget = min(90.0, max(15.0, distance / 0.35 + yaw_error / 0.4 + 8.0))
+        # Sized from the real cruise speed: at 0.35 m/s a 3 m leg capped at
+        # 0.15 m/s ran out of time mid-leg, stopped dead and restarted.
+        cruise = max(0.05, self._cruise_speed())
+        budget = min(120.0, max(15.0, distance / (0.7 * cruise) + yaw_error / 0.4 + 8.0))
         deadline = self.get_clock().now() + Duration(seconds=budget)
         settled = 0
         settle_yaw = None
@@ -277,6 +310,7 @@ class AprilTagNavigate(Node):
         reached = False
         while rclpy.ok() and self.get_clock().now() < deadline:
             if not self._pose_fresh():
+                self._shape_reset()
                 self._hold_still(hold)
                 self.sleep(0.05)
                 continue
@@ -287,10 +321,9 @@ class AprilTagNavigate(Node):
                 )
                 done = phase == "done"
             else:
-                forward, lateral, turn, done = holonomic_twist(
-                    self.pose, goal, travel_yaw, False, pos_tol=pos_tol, yaw_tol=yaw_tol
-                )
+                forward, lateral, turn, done = self._travel_twist(goal, travel_yaw, pos_tol, yaw_tol)
             forward, lateral, turn = self._keep_off_pallet(forward, lateral, turn)
+            forward, lateral = self._shape(forward, lateral, turning, done)
             if not done and reached:
                 # Hysteresis: once inside the tolerance, a tag fix that nudges the
                 # estimate by a centimetre or a degree is not worth re-steering all
@@ -306,6 +339,7 @@ class AprilTagNavigate(Node):
                 return True
             if done:
                 reached = True
+                self._shape_reset()
                 if settled == 0:
                     settle_yaw = base_yaw
                 settled += 1
@@ -397,6 +431,23 @@ class AprilTagNavigate(Node):
                 f"Did not reach ({x:.3f}, {y:.3f}); stopped at ({base_x:.3f}, {base_y:.3f}) yaw {base_yaw:.3f}"
             )
         return False
+
+    def _cruise_speed(self):
+        """Travel speed the time budget of a leg is sized for."""
+        if self.manual_move:
+            return min(0.35, float(self.get_parameter("manual_max_linear").value))
+        return 0.35
+
+    def _travel_twist(self, goal, travel_yaw, pos_tol, yaw_tol):
+        """``(forward, lateral, turn, done)`` on a leg that holds the heading."""
+        return holonomic_twist(self.pose, goal, travel_yaw, False, pos_tol=pos_tol, yaw_tol=yaw_tol)
+
+    def _shape(self, forward, lateral, turning, done):
+        """Last change to the body command before it is sent. Unshaped here."""
+        return forward, lateral
+
+    def _shape_reset(self):
+        """The chassis is being held still: forget any shaping state."""
 
     def _keep_off_pallet(self, forward, lateral, turn):
         """Drop any command that closes the gap to the pallet."""
@@ -522,12 +573,19 @@ class AprilTagNavigate(Node):
         self._rival_noted = others
 
     def _stop_wheels(self):
+        self._shape_reset()
         for _ in range(4):
             if self.via_cmd_vel:
                 self._send_twist(0.0, 0.0, 0.0)
             else:
                 self._send(self.steer_hold, [0.0, 0.0, 0.0, 0.0])
             self.sleep(0.05)
+
+
+def _pose_of(msg):
+    quat = msg.pose.pose.orientation
+    yaw = math.atan2(2.0 * quat.w * quat.z, 1.0 - 2.0 * quat.z * quat.z)
+    return (msg.pose.pose.position.x, msg.pose.pose.position.y, yaw)
 
 
 def _relax(pose):

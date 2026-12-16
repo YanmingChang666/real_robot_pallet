@@ -15,6 +15,14 @@ heading, stop at the start of the last leg until a fresh tag fix arrives (or
 ``checkpoint_wait`` runs out), drive the last leg, then yaw in place.
 The drive loop itself is ``navigate.AprilTagNavigate._drive``.
 
+``smooth_drive`` (default on): travel legs run on ``/apriltag/odom_smooth``
+(tag corrections blended into wheel odometry, no jumps) with a continuous
+braking profile to the next real stop, an acceleration limit, eased route
+corners and no cross-track sign flips (each flip stops the Linkhou chassis to
+re-steer); see ``smooth_drive``. The checkpoint then waits at the goal before
+the fine positioning instead of stopping before the last leg. Only that fine
+positioning and yaw at the goal run on the raw ``/apriltag/odom``.
+
 Publishes ``apriltag/path``, ``apriltag/goal``, ``apriltag/arrived`` and a JSON
 ``apriltag/nav_status`` line per goal (and ``{"event": "done"}`` at the end
 of the ``goals`` list).
@@ -43,6 +51,7 @@ from std_msgs.msg import String
 
 from wheel_robot_apriltag.motion import wrap
 from wheel_robot_apriltag.navigate import AprilTagNavigate
+from wheel_robot_apriltag.smooth_drive import CmdSmoother, TravelConfig, travel_twist
 from wheel_robot_apriltag.tile_map import Goal, NoRoute, TileMap, footprint_gap
 
 
@@ -79,6 +88,19 @@ class TileNavigate(AprilTagNavigate):
         self.declare_parameter("sheet_margin", 0.03)
         # Dry run without localization: plan from this goal (e.g. "pickup") instead of the estimate.
         self.declare_parameter("dry_start", "")
+        # Smooth travel (smooth_drive.py). travel_speed 0: manual_max_linear on
+        # the real chassis, 0.30 m/s in simulation.
+        self.declare_parameter("smooth_drive", True)
+        self.declare_parameter("travel_speed", 0.0)
+        self.declare_parameter("travel_accel", 0.20)  # m/s^2 speeding up
+        self.declare_parameter("travel_decel", 0.15)  # m/s^2 the braking profile plans with
+        self.declare_parameter("cmd_decel", 0.30)  # m/s^2 limit on the command slowing down
+        self.declare_parameter("brake_lag", 0.25)  # s before the chassis follows a command
+        self.declare_parameter("min_speed", 0.02)
+        self.declare_parameter("corner_speed", 0.08)
+        self.declare_parameter("corner_cross_tol", 0.05)
+        self.declare_parameter("cross_track_max", 0.03)  # m/s
+        self.declare_parameter("axis_flip_speed", 0.02)  # m/s; smaller reversals of one axis are held at 0
         path = str(self.get_parameter("map_path").value) or None
         self.map = TileMap(path)
         self.map.avoid_sheets = bool(self.get_parameter("avoid_sheets").value)
@@ -99,6 +121,34 @@ class TileNavigate(AprilTagNavigate):
         self.last_frame = None  # monotonic time of the last processed camera frame
         self.last_seen = None  # ... of the last frame with any tag detected
         self.guard = 0.05
+        self.smooth_drive = bool(self.get_parameter("smooth_drive").value)
+        speed = float(self.get_parameter("travel_speed").value)
+        if speed <= 0.0:
+            speed = float(self.get_parameter("manual_max_linear").value) if self.manual_move else 0.30
+        self.travel = TravelConfig(
+            v_max=speed,
+            v_min=float(self.get_parameter("min_speed").value),
+            decel=float(self.get_parameter("travel_decel").value),
+            lag=float(self.get_parameter("brake_lag").value),
+            corner_speed=min(speed, float(self.get_parameter("corner_speed").value)),
+            corner_cross_tol=float(self.get_parameter("corner_cross_tol").value),
+            cross_gain=float(self.get_parameter("cross_track_gain").value),
+            cross_max=float(self.get_parameter("cross_track_max").value),
+        )
+        self.smoother = CmdSmoother(
+            accel=float(self.get_parameter("travel_accel").value),
+            decel=float(self.get_parameter("cmd_decel").value),
+            flip_speed=float(self.get_parameter("axis_flip_speed").value),
+        )
+        self.stop_after = 0.0  # route metres past the current point before the next stop
+        self.leg_axis = None  # unit world vector of the current travel leg
+        self.leg_goal = None
+        self.next_point = None  # the point after a pass-through corner
+        if self.smooth_drive:
+            self.get_logger().info(
+                f"smooth_drive: cruise {speed:.2f} m/s, accel {self.smoother.accel:.2f} m/s^2, "
+                f"corners {self.travel.corner_speed:.2f} m/s; travel on /apriltag/odom_smooth"
+            )
         self.status_pub = self.create_publisher(String, "apriltag/nav_status", 10)
         self.create_subscription(PoseWithCovarianceStamped, "apriltag/tag_fix", self._on_fix, 10)
         self.create_subscription(String, "apriltag/status", self._on_status, 20)
@@ -243,14 +293,24 @@ class TileNavigate(AprilTagNavigate):
                 if not ok:
                     break
                 final = index == last_segment and k == len(points) - 1
-                if final:
+                if final and not self.smooth_drive:
                     self._checkpoint("the last leg runs on odometry since the previous fix")
                 # Roll through a corner only when the next point keeps this heading;
                 # before a turn in place, stop first.
                 corner = k < len(points) - 1
+                # Brake for the next real stop, not for every corner on the way.
+                self.stop_after = sum(
+                    math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(points[k:], points[k + 1:])
+                )
+                self.next_point = points[k + 1] if corner else None
                 ok = self._leg(px, py, yaw, turning=False, final=final, pass_through=corner)
         if ok:
             gx, gy = plan.segments[-1][1][-1]
+            if self.smooth_drive:
+                # Stopped at the goal anyway: wait for a fresh fix here, then
+                # position finely on the raw pose.
+                self.select_pose(False)
+                self._checkpoint("the fine positioning runs on odometry since the previous fix")
             ok = self._leg(gx, gy, plan.goal_yaw, turning=True, final=True)
         self._stop_wheels()
         if not ok:
@@ -288,6 +348,9 @@ class TileNavigate(AprilTagNavigate):
         if turning and not final:
             tol = max(tol, float(self.get_parameter("turn_pos_tol").value))
         self.pass_through = pass_through and not final and not turning
+        # Travel on the smooth pose; fine positioning at the goal on the raw one.
+        self.select_pose(self.smooth_drive and not (turning and final))
+        self.leg_axis = None
         params = [Parameter("pos_tol", Parameter.Type.DOUBLE, tol)]
         if final:
             params.append(Parameter("yaw_tol", Parameter.Type.DOUBLE, float(self.get_parameter("final_yaw_tol").value)))
@@ -307,6 +370,40 @@ class TileNavigate(AprilTagNavigate):
             self.get_logger().info(f"Leg budget ran out still closing in ({now * 100:.1f} cm/rad-equivalent left); continuing")
             remaining = now
         return False
+
+    # -- smooth travel (smooth_drive.py) -------------------------------------
+
+    def _cruise_speed(self):
+        if self.smooth_drive:
+            return self.travel.v_max
+        return super()._cruise_speed()
+
+    def _travel_twist(self, goal, travel_yaw, pos_tol, yaw_tol):
+        if not self.smooth_drive:
+            return super()._travel_twist(goal, travel_yaw, pos_tol, yaw_tol)
+        ex, ey = goal[0] - self.pose[0], goal[1] - self.pose[1]
+        if self.leg_axis is None or self.leg_goal != goal[:2]:
+            # Route legs run along one world axis: fix it at the start of the leg
+            # so a few mm of error near the end cannot swap the axes.
+            self.leg_goal = goal[:2]
+            self.leg_axis = (math.copysign(1.0, ex), 0.0) if abs(ex) >= abs(ey) else (0.0, math.copysign(1.0, ey))
+            if self.pass_through and self.next_point is not None:
+                self.smoother.prefer(_body_signs(self.pose[2], goal, self.next_point))
+        corner = self.pass_through
+        forward, lateral, done = travel_twist(
+            self.pose, goal, self.leg_axis, self.stop_after if corner else 0.0, corner, self.travel, pos_tol
+        )
+        return forward, lateral, 0.0, done
+
+    def _shape(self, forward, lateral, turning, done):
+        if not self.smooth_drive or turning:
+            return forward, lateral
+        if done:
+            return 0.0, 0.0
+        return self.smoother.step(forward, lateral, self.get_clock().now().nanoseconds * 1e-9)
+
+    def _shape_reset(self):
+        self.smoother.reset()
 
     def _remaining(self, x, y, yaw, turning):
         """Distance left, plus the heading error (0.3 m per rad) when the leg turns."""
@@ -434,6 +531,17 @@ class TileNavigate(AprilTagNavigate):
             lateral = -sine * world_x + cosine * world_y
             turn = 0.0
         return forward, lateral, turn
+
+
+def _body_signs(yaw, a, b):
+    """Signs of the base_link (forward, lateral) components of the direction a -> b."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    norm = math.hypot(dx, dy)
+    if norm < 1e-6:
+        return (0, 0)
+    c, s = math.cos(yaw), math.sin(yaw)
+    body = ((c * dx + s * dy) / norm, (-s * dx + c * dy) / norm)
+    return tuple(0 if abs(v) < 0.5 else (1 if v > 0 else -1) for v in body)
 
 
 def _turn(pose, yaw):

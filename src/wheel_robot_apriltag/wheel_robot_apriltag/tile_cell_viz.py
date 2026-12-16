@@ -6,6 +6,10 @@ Publishes
   stacker stops as arrows, and the carton slots of the first ``slot_layers``
   layers with their numbers. Slots are in the ``pallet`` frame, so they sit on
   the measured pallet once ``apriltag_tile_localize`` has seen a pallet tag.
+  With ``slot_file`` (a planner YAML: tools/plan_seven.py's
+  ``seven_place_poses.yaml``, or a ``slots`` file of plan_ring8 / a
+  ``seven_layerN`` file) the cartons of that plan are drawn instead of the
+  11-per-layer pattern, numbered in placing order with their stop.
 * ``/apriltag/robot`` (``MarkerArray``, every 2 s): the chassis footprint on
   ``base_link`` and each camera's field of view in its optical frame, so the
   robot and what its cameras cover show without any URDF.
@@ -91,11 +95,37 @@ def slots_in_pallet_frame(cell, layers):
     return out
 
 
+def slots_from_file(path, cell, layers):
+    """``[(label, layer index from 0, (x, y, z), (sx, sy, sz))]`` from a planner YAML, in placing order.
+
+    The planners give carton centres in the map's world frame; the ``pallet``
+    frame has its origin on the map's pallet centre.
+    """
+    import yaml
+
+    with open(path, encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+    cx, cy = cell.get("pallet_center", (0.0, 0.0))
+    top = float(cell["riser"]["top_z"])
+    entries = data.get("boxes") or data.get("slots") or []
+    out = []
+    for n, entry in enumerate(entries, start=1):
+        layer = int(entry.get("layer", data.get("layer", 1))) - 1
+        if layer >= layers or "carton" not in entry:
+            continue
+        (x, y), size = entry["carton"]["centre"], entry["carton"]["size"]
+        sz = float(size[2]) if len(size) > 2 else BOX_HEIGHT
+        label = f"{n} {entry.get('park', '').replace('park_', '')}".strip()
+        out.append((label, layer, (x - cx, y - cy, top + (layer + 0.5) * sz), (size[0], size[1], sz)))
+    return out
+
+
 class TileCellViz(Node):
     def __init__(self):
         super().__init__("apriltag_tile_cell_viz")
         self.declare_parameter("map_path", "")
         self.declare_parameter("slot_layers", 1)
+        self.declare_parameter("slot_file", "")  # planner YAML; empty: the 11-per-layer pattern
         self.declare_parameter("world_frame", "world")
         self.declare_parameter("pallet_frame", "pallet")
         self.declare_parameter("base_frame", "base_link")
@@ -302,7 +332,9 @@ class TileCellViz(Node):
             add(arrow)
             add(self._text("stop_names", k, (stop["x"], stop["y"], 0.12), stop["name"], 0.07, (0.95, 0.55, 0.1, 1.0)))
         layers = max(0, int(self.get_parameter("slot_layers").value))
-        for k, (index, layer, center, box) in enumerate(slots_in_pallet_frame(cell, layers)):
+        slot_file = str(self.get_parameter("slot_file").value)
+        slots = slots_from_file(slot_file, cell, layers) if slot_file else slots_in_pallet_frame(cell, layers)
+        for k, (index, layer, center, box) in enumerate(slots):
             shade = 0.85 - 0.06 * (layer % 3)
             add(self._box("slots", k, center, (box[0] - 0.004, box[1] - 0.004, box[2] - 0.004),
                           (shade, 0.55, 0.2, 0.35), frame=self.pallet))

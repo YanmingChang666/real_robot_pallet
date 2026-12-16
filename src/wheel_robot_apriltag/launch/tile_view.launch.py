@@ -41,6 +41,8 @@ def generate_launch_description():
             DeclareLaunchArgument("robot_model", default_value="true",
                                   description="false when MoveIt (which has its own robot_state_publisher) runs"),
             DeclareLaunchArgument("slot_layers", default_value="1", description="carton slot layers to draw (0..9)"),
+            DeclareLaunchArgument("slot_file", default_value="",
+                                  description="planner YAML of the cartons to draw (empty: the 11-per-layer pattern)"),
             DeclareLaunchArgument("map_path", default_value=""),
             DeclareLaunchArgument("rviz", default_value="true"),
             Node(
@@ -60,6 +62,7 @@ def generate_launch_description():
                     {
                         "map_path": ParameterValue(LaunchConfiguration("map_path"), value_type=str),
                         "slot_layers": ParameterValue(LaunchConfiguration("slot_layers"), value_type=int),
+                        "slot_file": ParameterValue(LaunchConfiguration("slot_file"), value_type=str),
                         "joint_relay": ParameterValue(robot_model, value_type=bool),
                     }
                 ],

@@ -18,5 +18,7 @@ source "$SIM_WS/install/setup.bash"
 set -u
 # shellcheck disable=SC1091
 source "$SIM_WS/tools/ros_env.sh"
+# ~/.local numpy 1.26 breaks the ROS message extensions built for the system numpy 1.21
+export PYTHONNOUSERSITE=1
 cd "$ROOT"
 exec python3 tools/sim_cycle.py "$@"

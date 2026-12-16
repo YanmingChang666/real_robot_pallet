@@ -211,8 +211,12 @@ class Box:
         return (self.T[:3, :3] @ pts.T).T + self.T[:3, 3]
 
 
-def cell_boxes(map_path, stop):
-    """Stand, pallet, riser, the layer-1 cartons already placed before this park's slot, and the target."""
+def cell_boxes(map_path, stop, layout=None):
+    """Stand, pallet, riser, the layer-1 cartons already placed before this park's slot, and the target.
+
+    ``layout`` ({"cartons": [...], "target": {...}}, each {name, centre (x, y), size (x, y, z)}, from a
+    state file such as plan_ring8's) replaces the eleven-carton pattern.
+    """
     import json
 
     from wheel_robot_stack import eleven
@@ -234,6 +238,18 @@ def cell_boxes(map_path, stop):
     sim_c = (PALLET_ORIGIN[0] + PALLET_FOOTPRINT[0] / 2.0, PALLET_ORIGIN[1] + PALLET_FOOTPRINT[1] / 2.0)
     shift = (ox + fx / 2.0 - sim_c[0], oy + fy / 2.0 - sim_c[1])
     target = None
+    if layout and stop != "pickup":
+        # "bottom": height of the carton's underside above the riser top (0 = first layer)
+        for entry in layout.get("cartons") or []:
+            (cx, cy), size = entry["centre"], entry["size"]
+            z = top + float(entry.get("bottom", 0.0)) + size[2] / 2.0
+            boxes.append(Box(f"carton {entry['name']}", (cx, cy, z), size, kind="carton"))
+        entry = layout.get("target")
+        if entry:
+            (cx, cy), size = entry["centre"], entry["size"]
+            z = top + float(entry.get("bottom", 0.0)) + size[2] / 2.0
+            target = Box(entry["name"], (cx, cy, z), size, kind="target")
+        return boxes, target
     slots = [s for s in eleven.layer_slots(0) if s.role != "center"]
     for slot in slots if stop != "pickup" else []:
         size = eleven.box_size(slot)
@@ -316,7 +332,8 @@ def load_states(path):
         states.append({"name": entry["name"], "description": entry.get("description", ""),
                        "q": q, "base": (x, y, math.radians(yaw)), "suction": entry.get("suction")})
     stop = data.get("stop") or Path(path).stem.rsplit("_", 2)[0]
-    return stop, states
+    layout = {"cartons": data.get("cartons"), "target": data.get("target")} if "target" in data else None
+    return stop, states, layout
 
 
 def states_from_retarget(stop, measured):
@@ -580,7 +597,7 @@ def main(argv=None):
         if not args.stop:
             parser.error("--measured needs --stop")
         x, y, yaw = (float(v) for v in args.measured.split(","))
-        stop, states = args.stop, states_from_retarget(args.stop, (x, y, math.radians(yaw)))
+        stop, states, layout = args.stop, states_from_retarget(args.stop, (x, y, math.radians(yaw))), None
     else:
         path = args.states
         if not path:
@@ -589,9 +606,9 @@ def main(argv=None):
                 parser.error("no state file: give one, or --stop and --measured")
             path = files[-1]
         print(f"状态文件 {path}")
-        stop, states = load_states(path)
+        stop, states, layout = load_states(path)
     robot = Robot(args.urdf)
-    boxes, target = cell_boxes(args.map or default_map(), stop)
+    boxes, target = cell_boxes(args.map or default_map(), stop, layout)
     results = report(robot, boxes, stop, states, args.warn_mm / 1000.0, args.path_steps, target)
     if args.view:
         view(robot, boxes, target, stop, states, results, args.warn_mm / 1000.0)

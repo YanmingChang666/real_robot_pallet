@@ -84,6 +84,7 @@ def _nodes(context, *args, **kwargs):
                 {
                     "map_path": map_path,
                     "slot_layers": int(LaunchConfiguration("slot_layers").perform(context)),
+                    "slot_file": LaunchConfiguration("slot_file").perform(context),
                     "joint_relay": urdf_path is not None,
                     "joint_states_in": LaunchConfiguration("joint_states_in").perform(context),
                     "urdf_path": urdf_path or "",
@@ -124,6 +125,8 @@ def generate_launch_description():
             DeclareLaunchArgument("d435_static", default_value="true",
                                   description="false once the D435 is calibrated (the localizer publishes its moving pose)"),
             DeclareLaunchArgument("slot_layers", default_value="1"),
+            DeclareLaunchArgument("slot_file", default_value="",
+                                  description="planner YAML of the cartons to draw (empty: the 11-per-layer pattern)"),
             DeclareLaunchArgument("rviz", default_value="true"),
             OpaqueFunction(function=_nodes),
         ]
