@@ -106,7 +106,21 @@ wait_gone() {
   return 1
 }
 
+# A bringup that already reached its goal still waits on `ros2 topic echo` for up to
+# NAV_TIMEOUT, and that process holds the lock. stop must end it too.
+release_other_bringups() {
+  local pid
+  while read -r pid; do
+    [ -n "$pid" ] || continue
+    [ "$pid" = "$$" ] && continue
+    [ "$pid" = "$PPID" ] && continue
+    kill -TERM "$pid" 2>/dev/null || true
+    pkill -TERM -P "$pid" 2>/dev/null || true
+  done < <(pgrep -f '[t]ools/real_run.sh' || true)
+}
+
 stop_nodes() {
+  release_other_bringups
   # SIGINT first, once per node: what Ctrl-C would do, so every node shuts down cleanly.
   signal_jobs INT
   wait_gone 5 && return 0
@@ -506,7 +520,10 @@ publish_goal() {
 watch_goal() {
   local goal="$1"
   local result="$LOG_DIR/nav_result"
-  rm -f "$result"
+  local fifo="$LOG_DIR/nav_status.fifo"
+  local echo_pid status
+  rm -f "$result" "$fifo"
+  mkfifo "$fifo"
   (
     set -euo pipefail
     cd "$ROOT"
@@ -514,8 +531,18 @@ watch_goal() {
     # shellcheck disable=SC1091
     source "$ROOT/tools/ros_env_real.sh" >/dev/null
     [ "${ROS_DOMAIN_ID:-}" = "0" ]
-    timeout "$NAV_TIMEOUT" ros2 topic echo /apriltag/nav_status --field data
-  ) | nav_matches "$goal" "$result"
+    exec timeout "$NAV_TIMEOUT" ros2 topic echo /apriltag/nav_status --field data
+  ) >"$fifo" &
+  echo_pid=$!
+  set +e
+  nav_matches "$goal" "$result" <"$fifo"
+  status=$?
+  set -e
+  # topic echo otherwise stays up until NAV_TIMEOUT and keeps the bringup lock.
+  kill "$echo_pid" 2>/dev/null || true
+  wait "$echo_pid" 2>/dev/null || true
+  rm -f "$fifo"
+  return "$status"
 }
 
 send_goal() {
@@ -686,12 +713,21 @@ bringup() {
   if pgrep -af 'cmd_vel_motor|teleop_twist_keyboard' >/dev/null 2>&1; then
     die "cmd_vel_motor 或键盘遥控还在，拒绝导航"
   fi
-  start_domain0 navigate \
-    ros2 run wheel_robot_apriltag apriltag_tile_navigate --ros-args \
-    -p "map_path:=$RESOLVED_MAP" \
-    -p execute:=true \
-    -p manual_move:=true \
+  local nav_args=(
+    ros2 run wheel_robot_apriltag apriltag_tile_navigate --ros-args
+    -p "map_path:=$RESOLVED_MAP"
+    -p execute:=true
+    -p manual_move:=true
     -p serve:=true
+  )
+  if [ -n "${NAV_PARAMS:-}" ]; then
+    local token
+    for token in $NAV_PARAMS; do
+      nav_args+=(-p "$token")
+    done
+    echo "导航额外参数: $NAV_PARAMS"
+  fi
+  start_domain0 navigate "${nav_args[@]}"
   wait_domain0_log navigate
   wait_one '/apriltag_tile_navigate' 'apriltag_tile_navigate'
   wait_navigator_ready
