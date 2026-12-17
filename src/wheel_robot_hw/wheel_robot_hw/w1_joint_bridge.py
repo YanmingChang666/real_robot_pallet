@@ -1,7 +1,8 @@
 """Publish W1 arm, waist, and lift feedback as /joint_states for RViz.
 
-W1 runs on FastRTPS domain 21 and publishes JSON strings. This navigation
-workspace uses CycloneDDS domain 0 and draws the URDF from sensor_msgs/JointState.
+W1 runs on FastRTPS domain 23 (kunpeng runtime_env.sh) and publishes JSON
+strings. This navigation workspace uses CycloneDDS domain 0 and draws the URDF
+from sensor_msgs/JointState.
 One process cannot speak both middlewares, so the bridge keeps the caller's ROS
 environment and spawns a tap that only subscribes on the W1 domain. The tap
 writes each snapshot to the bridge over a pipe. Nothing here enables a servo
@@ -61,16 +62,26 @@ def _arm_joints(arm, names):
     return joints
 
 
+def _axis_deg(body, name, legacy_key, legacy_valid):
+    """Degrees from kunpeng /W1/waist/state, or the older /W1/body/state waist object."""
+    axis = body.get(name) if isinstance(body.get(name), dict) else None
+    if axis is not None and axis.get("feedback_valid") is True:
+        return _finite(axis.get("angle_deg"))
+    waist = body.get("waist") if isinstance(body.get("waist"), dict) else {}
+    if waist.get(legacy_valid) is True:
+        return _finite(waist.get(legacy_key))
+    return None
+
+
 def _body_joints(body, pitch_sign, yaw_sign, lift_zero_mm):
     if not isinstance(body, dict):
         return []
     joints = []
-    waist = body.get("waist") if isinstance(body.get("waist"), dict) else {}
-    tilt = _finite(waist.get("tilt_deg"))
-    yaw = _finite(waist.get("yaw_deg"))
-    if waist.get("tilt_valid") and tilt is not None:
+    tilt = _axis_deg(body, "tilt", "tilt_deg", "tilt_valid")
+    yaw = _axis_deg(body, "yaw", "yaw_deg", "yaw_valid")
+    if tilt is not None:
         joints.append((PITCH, math.radians(tilt * pitch_sign)))
-    if waist.get("yaw_valid") and yaw is not None:
+    if yaw is not None:
         joints.append((YAW, math.radians(yaw * yaw_sign)))
     lift = body.get("lift") if isinstance(body.get("lift"), dict) else {}
     height = _finite(lift.get("height_mm"))
@@ -107,7 +118,7 @@ def tap_main():
     rclpy.init(args=argv)
     node = Node("w1_joint_tap")
     node.declare_parameter("arm_topic", "/W1/arm/state")
-    node.declare_parameter("body_topic", "/W1/body/state")
+    node.declare_parameter("body_topic", "/W1/waist/state")
 
     def emit(source, message):
         state = _loads_state(message.data)
@@ -131,14 +142,49 @@ def tap_main():
             rclpy.shutdown()
 
 
-def _tap_env(domain_id):
+KUNPENG = os.environ.get("W1_ROOT", "/home/nvidia/kunpeng")
+
+
+def _tap_process(domain_id, arm_topic, body_topic):
+    """Subscribe with kunpeng's ROS, not the navigation CycloneDDS environment.
+
+    The W1 stack is Python 3.12 on FastRTPS domain 23. Sourcing runtime_env.sh
+    and the release local_setup.bash is what makes those topics visible.
+    """
+    script = """
+set -eo pipefail
+set +u
+cd "$W1_ROOT"
+source ./runtime_env.sh
+source "$RELEASE/ros/install/local_setup.bash"
+set -u
+unset CYCLONEDDS_URI
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export ROS_DOMAIN_ID="$W1_DOMAIN_ID"
+export ROS_LOCALHOST_ONLY=0
+export PYTHONUNBUFFERED=1
+export ROS_DISABLE_DAEMON=1
+exec python3 "$TAP_PY" --tap --ros-args -p "arm_topic:=$ARM_TOPIC" -p "body_topic:=$BODY_TOPIC"
+"""
     env = os.environ.copy()
     env.pop("CYCLONEDDS_URI", None)
-    env["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
-    env["ROS_DOMAIN_ID"] = str(domain_id)
-    env["ROS_LOCALHOST_ONLY"] = "0"
-    env["PYTHONUNBUFFERED"] = "1"
-    return env
+    env.update(
+        {
+            "W1_ROOT": KUNPENG,
+            "W1_DOMAIN_ID": str(domain_id),
+            "TAP_PY": os.path.abspath(__file__),
+            "ARM_TOPIC": arm_topic,
+            "BODY_TOPIC": body_topic,
+        }
+    )
+    return subprocess.Popen(
+        ["bash", "-c", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        text=True,
+        bufsize=1,
+    )
 
 
 def bridge_main(args=None):
@@ -151,14 +197,14 @@ def bridge_main(args=None):
     rclpy.init(args=args)
     node = Node("w1_joint_bridge")
     node.declare_parameter("arm_topic", "/W1/arm/state")
-    node.declare_parameter("body_topic", "/W1/body/state")
+    node.declare_parameter("body_topic", "/W1/waist/state")
     node.declare_parameter("joint_states_topic", "/joint_states")
     node.declare_parameter("pitch_sign", 1.0)
     node.declare_parameter("yaw_sign", -1.0)
     node.declare_parameter("lift_zero_mm", 0.0)
     node.declare_parameter("lift_min_m", LIFT_MIN_M)
     node.declare_parameter("rate_hz", 20.0)
-    node.declare_parameter("w1_domain_id", 21)
+    node.declare_parameter("w1_domain_id", 23)
     node.declare_parameter("stale_s", 2.0)
 
     arm_topic = str(node.get_parameter("arm_topic").value)
@@ -169,23 +215,7 @@ def bridge_main(args=None):
     seen = {"arm": False, "body": False}
     lock = threading.Lock()
 
-    command = [
-        sys.argv[0],
-        "--tap",
-        "--ros-args",
-        "-p",
-        f"arm_topic:={arm_topic}",
-        "-p",
-        f"body_topic:={body_topic}",
-    ]
-    tap = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=_tap_env(int(node.get_parameter("w1_domain_id").value)),
-        text=True,
-        bufsize=1,
-    )
+    tap = _tap_process(int(node.get_parameter("w1_domain_id").value), arm_topic, body_topic)
 
     def read_stdout():
         assert tap.stdout is not None

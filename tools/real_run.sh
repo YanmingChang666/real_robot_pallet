@@ -9,14 +9,14 @@
 #   tools/real_run.sh url          # print the web view address(es)
 #
 # Domain 0 processes always unset ROS_DOMAIN_ID before sourcing tools/ros_env_real.sh.
-# Torso activation is a separate process on FastRTPS domain 21. That environment
-# is never used to start the bridge, the localizer, or navigation.
-# The W1 driver (w1-robot, domain 21) is left running.
+# Torso and arm activation are separate processes on FastRTPS domain 23 (kunpeng).
+# That environment is never used to start the bridge, the localizer, or navigation.
+# The W1 driver (kunpeng w1_robot, domain 23) is left running.
 #
 # Order:
 #   0. stop leftover localize / navigate / tile_nav / tile_view / joint bridge / D435
 #   1. head D435 on domain 0
-#   2. activate the torso on domain 21 and require valid waist and lift feedback
+#   2. activate torso and arms on domain 23; require valid waist, lift, and arm joints
 #   3. joint bridge on domain 0
 #   4. one AprilTag localizer (tools/tile_nav_d435.sh, navigate stays off)
 #   5. web view instead of RViz (tools/tile_view_real.sh rviz:=false web:=true)
@@ -32,7 +32,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG_DIR="$ROOT/log/real_run"
 MAP_DEFAULT="$ROOT/maps/wheel_robot_floor_tags_1x1.json"
-W1_SETUP="/home/nvidia/w1-deploy/current/ros/install/setup.bash"
+W1_ROOT="/home/nvidia/kunpeng"
 NAV_TIMEOUT=600
 WEB_PORT="${WEB_PORT:-8080}"
 
@@ -46,7 +46,7 @@ usage() {
   tools/real_run.sh goto <点位>  栈已在跑时只发目标，例如 A1、C2、C2@90
   tools/real_run.sh <点位>       同上
   tools/real_run.sh cancel [目标] 取消导航：目标是 id、点位文本或名字；不写则取消当前和排队的全部
-  tools/real_run.sh stop         停掉定位、导航、网页视图、关节桥、头顶 D435（不停域 21 的 W1）
+  tools/real_run.sh stop         停掉定位、导航、网页视图、关节桥、头顶 D435（不停域 23 的 W1）
   tools/real_run.sh url          打印网页视图地址
 
 日志: $LOG_DIR/
@@ -261,11 +261,36 @@ body_flags_ok() {
   python3 -c '
 import json, sys
 data = json.loads(sys.argv[1])
+tilt_axis = data.get("tilt") if isinstance(data.get("tilt"), dict) else {}
+yaw_axis = data.get("yaw") if isinstance(data.get("yaw"), dict) else {}
 waist = data.get("waist") if isinstance(data.get("waist"), dict) else {}
 lift = data.get("lift") if isinstance(data.get("lift"), dict) else {}
-tilt, yaw, lift_ok = waist.get("tilt_valid"), waist.get("yaw_valid"), lift.get("feedback_valid")
+tilt = tilt_axis.get("feedback_valid", waist.get("tilt_valid"))
+yaw = yaw_axis.get("feedback_valid", waist.get("yaw_valid"))
+lift_ok = lift.get("feedback_valid")
 print(f"tilt_valid={tilt} yaw_valid={yaw} lift.feedback_valid={lift_ok}")
 sys.exit(0 if tilt is True and yaw is True and lift_ok is True else 1)
+' "$payload"
+}
+
+arm_feedback_ok() {
+  local payload
+  payload="$(json_payload "$1")" || return 1
+  python3 -c '
+import json, sys
+data = json.loads(sys.argv[1])
+
+def ready(arm):
+    if not isinstance(arm, dict) or arm.get("feedback_valid") is not True:
+        return False
+    joint = arm.get("joint")
+    degrees = joint.get("joints_deg") if isinstance(joint, dict) else None
+    return isinstance(degrees, list) and len(degrees) >= 7
+
+left = ready(data.get("left_arm"))
+right = ready(data.get("right_arm"))
+print(f"left_arm={left} right_arm={right}")
+sys.exit(0 if left and right else 1)
 ' "$payload"
 }
 
@@ -403,41 +428,78 @@ wait_one() {
   die "$label 没有起来"
 }
 
-activate_torso() {
+# Kunpeng W1: FastRTPS domain 23. Do not reuse the domain-0 ros2cli daemon.
+source_w1() {
   (
     set +u
+    cd "$W1_ROOT"
+    # shellcheck disable=SC1091
+    source ./runtime_env.sh
+    # shellcheck disable=SC1091
+    source "$RELEASE/ros/install/local_setup.bash"
     unset CYCLONEDDS_URI
-    unset ROS_DOMAIN_ID
     export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-    export ROS_DOMAIN_ID=21
-    # shellcheck disable=SC1091
-    source /opt/ros/humble/setup.bash
-    # shellcheck disable=SC1091
-    source "$W1_SETUP"
+    export ROS_DOMAIN_ID=23
+    export ROS_DISABLE_DAEMON=1
     set -u
-    if [ "${ROS_DOMAIN_ID:-}" != "21" ] || [ -n "${CYCLONEDDS_URI:-}" ]; then
-      echo "躯干激活环境不对: ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-unset} CYCLONEDDS_URI=${CYCLONEDDS_URI:-}" >&2
+    if [ "${ROS_DOMAIN_ID:-}" != "23" ] || [ -n "${CYCLONEDDS_URI:-}" ]; then
+      echo "W1 环境不对: ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-unset} CYCLONEDDS_URI=${CYCLONEDDS_URI:-}" >&2
       exit 1
     fi
     if [ "${RMW_IMPLEMENTATION:-}" != "rmw_fastrtps_cpp" ]; then
-      echo "躯干激活 RMW=${RMW_IMPLEMENTATION:-unset}，应为 rmw_fastrtps_cpp" >&2
+      echo "W1 环境 RMW=${RMW_IMPLEMENTATION:-unset}，应为 rmw_fastrtps_cpp" >&2
       exit 1
     fi
-    timeout 40 ros2 service call /W1/body/activate std_srvs/srv/Trigger '{}'
+    "$@"
   )
 }
 
+activate_torso() {
+  source_w1 timeout 40 ros2 service call /W1/waist/activate std_srvs/srv/SetBool '{data: true}'
+}
+
+# The arm driver publishes /W1/arm/state while disconnected, with feedback_valid
+# false and joint null. Unlike the waist, it does not connect by itself.
+activate_arms() {
+  source_w1 timeout 60 ros2 service call /W1/arm/activate std_srvs/srv/SetBool '{data: true}'
+}
+
+# One subscription for the whole wait. ros2 topic hz exits on a 4s timeout and
+# often prints nothing while the D435 is reconnecting every minute.
+color_rate() {
+  local seconds="$1"
+  run_domain0 python3 -c '
+import sys, time
+import rclpy
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import Image
+seconds = float(sys.argv[1])
+rclpy.init()
+node = rclpy.create_node("real_run_color_rate")
+state = {"n": 0, "t0": None}
+
+def cb(msg):
+    state["n"] += 1
+    if state["t0"] is None:
+        state["t0"] = time.monotonic()
+
+node.create_subscription(Image, "/camera/camera/color/image_raw", cb, qos_profile_sensor_data)
+deadline = time.monotonic() + seconds
+while time.monotonic() < deadline and state["n"] < 10:
+    rclpy.spin_once(node, timeout_sec=0.2)
+n = state["n"]
+ok = n >= 2 and state["t0"] is not None
+if ok:
+    dt = max(time.monotonic() - state["t0"], 1e-3)
+    print("average rate: %.3f" % ((n - 1) / dt), flush=True)
+node.destroy_node()
+rclpy.shutdown()
+sys.exit(0 if ok else 1)
+' "$seconds"
+}
+
 wait_camera() {
-  local output deadline=$((SECONDS + 70))
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    output="$(run_domain0 timeout 4 ros2 topic hz /camera/camera/color/image_raw --window 2 2>&1 || true)"
-    if printf '%s\n' "$output" | grep -q 'average rate'; then
-      printf '%s\n' "$output" | grep 'average rate' | head -1
-      return 0
-    fi
-    sleep 2
-  done
-  return 1
+  color_rate 70
 }
 
 wait_joints() {
@@ -601,8 +663,8 @@ bringup() {
   if [ ! -f "$ROOT/install/setup.bash" ]; then
     die "没有 $ROOT/install/setup.bash ，先在这个工作空间 colcon build"
   fi
-  if [ ! -f "$W1_SETUP" ]; then
-    die "没有 $W1_SETUP"
+  if [ ! -f "$W1_ROOT/runtime_env.sh" ] || [ ! -f "$W1_ROOT/release/ros/install/local_setup.bash" ]; then
+    die "没有 $W1_ROOT 的 runtime_env.sh 或 release/ros/install/local_setup.bash"
   fi
 
   # Drop a domain inherited from the caller's shell. Children set their own.
@@ -615,15 +677,19 @@ bringup() {
   if [ -n "$left" ]; then
     die "这些进程还在:$left"
   fi
-  echo "域 21 上的 W1 驱动保持不动。旧的 rs_launch.py 已停，接下来重新打开头顶 D435。"
+  echo "域 23 上的 W1 驱动保持不动。旧的 rs_launch.py 已停，接下来重新打开头顶 D435。"
 
   say "1. 头顶 D435（域 0）"
-  if run_domain0 timeout 8 ros2 topic hz /camera/camera/color/image_raw --window 3 2>&1 | grep -q 'average rate'; then
+  local color_line=""
+  if color_line="$(color_rate 8)"; then
     echo "彩色图已经在发，不重复启动 rs_launch.py。"
+    echo "$color_line"
   else
     if pgrep -f 'rs_launch.py' >/dev/null 2>&1; then
       die "rs_launch.py 还在，但域 0 看不到 /camera/camera/color/image_raw。执行 tools/real_run.sh stop 后再启动。"
     fi
+    echo "等 D435 从刚才的 USB 断开里恢复。"
+    sleep 2
     start_domain0 camera \
       ros2 launch realsense2_camera rs_launch.py \
       rgb_camera.color_profile:=1280,720,30 \
@@ -635,34 +701,23 @@ bringup() {
     if ! wait_camera; then
       echo "---- $LOG_DIR/camera.log ----" >&2
       tail -n 40 "$LOG_DIR/camera.log" >&2 || true
-      die "约 70 秒内没有 /camera/camera/color/image_raw"
+      die "约 70 秒内没有连续的 /camera/camera/color/image_raw。D435 大约每 60 秒从 USB 掉线一次。"
     fi
   fi
 
-  say "2. 激活躯干（单独的域 21 进程，用完即退）"
+  say "2. 激活躯干（单独的域 23 进程，用完即退）"
   local service_out
   service_out="$(activate_torso 2>&1)" || {
     printf '%s\n' "$service_out" >&2
-    die "激活躯干失败。这个失败不会把域 21 留在当前脚本里。"
+    die "激活躯干失败。这个失败不会把域 23 留在当前脚本里。"
   }
   printf '%s\n' "$service_out"
   if ! printf '%s\n' "$service_out" | service_succeeded; then
-    die "/W1/body/activate 没有 success=True"
+    die "/W1/waist/activate 没有 success=True"
   fi
   local state_out="" flags=1 i
   for i in $(seq 1 15); do
-    state_out="$(
-      set +u
-      unset CYCLONEDDS_URI
-      unset ROS_DOMAIN_ID
-      export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-      export ROS_DOMAIN_ID=21
-      # shellcheck disable=SC1091
-      source /opt/ros/humble/setup.bash
-      # shellcheck disable=SC1091
-      source "$W1_SETUP"
-      timeout 8 ros2 topic echo /W1/body/state --once --field data
-    )" || state_out=""
+    state_out="$(source_w1 timeout 8 ros2 topic echo /W1/waist/state --once --field data)" || state_out=""
     if [ -n "$state_out" ] && flags_text="$(body_flags_ok "$state_out")"; then
       echo "$flags_text"
       flags=0
@@ -674,6 +729,32 @@ bringup() {
     echo "最后一帧状态:" >&2
     printf '%s\n' "$state_out" >&2
     die "tilt_valid、yaw_valid、lift.feedback_valid 没有都是 true"
+  fi
+
+  say "2b. 连接双臂（单独的域 23 进程，用完即退）"
+  local arm_out
+  arm_out="$(activate_arms 2>&1)" || {
+    printf '%s\n' "$arm_out" >&2
+    die "连接双臂失败。这个失败不会把域 23 留在当前脚本里。"
+  }
+  printf '%s\n' "$arm_out"
+  if ! printf '%s\n' "$arm_out" | service_succeeded; then
+    die "/W1/arm/activate 没有 success=True"
+  fi
+  local arm_state="" arm_flags=1
+  for i in $(seq 1 15); do
+    arm_state="$(source_w1 timeout 8 ros2 topic echo /W1/arm/state --once --field data)" || arm_state=""
+    if [ -n "$arm_state" ] && arm_text="$(arm_feedback_ok "$arm_state")"; then
+      echo "$arm_text"
+      arm_flags=0
+      break
+    fi
+    sleep 1
+  done
+  if [ "$arm_flags" -ne 0 ]; then
+    echo "最后一帧手臂状态:" >&2
+    printf '%s\n' "$arm_state" >&2
+    die "左右臂 feedback_valid 不是 true，或 joints_deg 不足 7 个"
   fi
 
   say "3. 关节桥（新进程，域 0）"
@@ -769,7 +850,7 @@ main() {
       if [ -n "$left" ]; then
         die "还在:$left"
       fi
-      echo "已停。域 21 的 W1 驱动没动。"
+      echo "已停。域 23 的 W1 驱动没动。"
       ;;
     up)
       [ "$#" -eq 0 ] || [ "$#" -eq 1 ] || die "启动不要带参数。到了 pickup 之后用 tools/real_run.sh goto <点位>"
