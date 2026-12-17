@@ -43,6 +43,7 @@ class Goal:
     x: float
     y: float
     yaw: float = None  # None keeps the heading the chassis arrives with
+    request: str = None  # the goal text as received, echoed in nav_status
 
 
 @dataclass

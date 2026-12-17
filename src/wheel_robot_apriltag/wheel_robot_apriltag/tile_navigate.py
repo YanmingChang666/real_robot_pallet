@@ -195,9 +195,14 @@ class TileNavigate(AprilTagNavigate):
 
     def _on_goal_name(self, msg):
         try:
-            self.queue.append(self.map.parse_goal(msg.data))
+            goal = self.map.parse_goal(msg.data)
         except ValueError as error:
             self.get_logger().error(str(error))
+            # Answer the sender too, so a typo is not mistaken for a goal still queued.
+            self._report({"event": "failed", "goal": msg.data.strip(), "request": msg.data, "reason": str(error)})
+            return
+        goal.request = msg.data
+        self.queue.append(goal)
 
     def _on_goal_pose(self, msg):
         q = msg.pose.orientation
@@ -259,7 +264,7 @@ class TileNavigate(AprilTagNavigate):
             plan = self.map.plan(start, goal, margin=float(self.get_parameter("margin").value))
         except NoRoute as error:
             self.get_logger().error(str(error))
-            self._report({"event": "failed", "goal": goal.name, "reason": str(error)})
+            self._report({"event": "failed", "goal": goal.name, "request": goal.request, "reason": str(error)})
             return False
         self._publish_plan(start, plan)
         self._publish_tracks(start, plan)
@@ -275,7 +280,7 @@ class TileNavigate(AprilTagNavigate):
         )
         if dry:
             end = (plan.segments[-1][1][-1][0], plan.segments[-1][1][-1][1], plan.goal_yaw)
-            self._report({"event": "planned", "goal": goal.name, "goal_pose": list(end), "paper_m_planned": round(on_paper, 3),
+            self._report({"event": "planned", "goal": goal.name, "request": goal.request, "goal_pose": list(end), "paper_m_planned": round(on_paper, 3),
                           "sheets": exposure["sheets"]})
             self.dry_pose = end
             self.sleep(float(self.get_parameter("dwell").value))
@@ -314,7 +319,7 @@ class TileNavigate(AprilTagNavigate):
             ok = self._leg(gx, gy, plan.goal_yaw, turning=True, final=True)
         self._stop_wheels()
         if not ok:
-            self._report({"event": "failed", "goal": goal.name, "reason": "drive loop gave up"})
+            self._report({"event": "failed", "goal": goal.name, "request": goal.request, "reason": "drive loop gave up"})
             return False
         x, y, yaw = self.pose
         self.arrived_pub.publish(self._stamp(self.pose))
@@ -333,6 +338,7 @@ class TileNavigate(AprilTagNavigate):
             {
                 "event": "arrived",
                 "goal": goal.name,
+                "request": goal.request,
                 "goal_pose": [goal.x, goal.y, plan.goal_yaw],
                 "estimate": [x, y, yaw],
                 "paper_m_planned": round(on_paper, 3),

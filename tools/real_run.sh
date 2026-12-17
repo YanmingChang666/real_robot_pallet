@@ -5,6 +5,7 @@
 #   tools/real_run.sh goto A1      # stack already up: publish one goal
 #   tools/real_run.sh A1           # same as goto
 #   tools/real_run.sh stop         # stop the domain-0 nodes this script starts
+#   tools/real_run.sh url          # print the web view address(es)
 #
 # Domain 0 processes always unset ROS_DOMAIN_ID before sourcing tools/ros_env_real.sh.
 # Torso activation is a separate process on FastRTPS domain 21. That environment
@@ -17,7 +18,8 @@
 #   2. activate the torso on domain 21 and require valid waist and lift feedback
 #   3. joint bridge on domain 0
 #   4. one AprilTag localizer (tools/tile_nav_d435.sh, navigate stays off)
-#   5. RViz (tools/tile_view_real.sh)
+#   5. web view instead of RViz (tools/tile_view_real.sh rviz:=false web:=true)
+#      open http://<robot-ip>:8080/ (WEB_PORT) on any device on the network
 #   6. one navigator, then the initial goal (pickup)
 #
 # Ctrl-C or closing the terminal stops this script only. Nodes keep running,
@@ -31,6 +33,7 @@ LOG_DIR="$ROOT/log/real_run"
 MAP_DEFAULT="$ROOT/maps/wheel_robot_floor_tags_1x1.json"
 W1_SETUP="/home/nvidia/w1-deploy/current/ros/install/setup.bash"
 NAV_TIMEOUT=600
+WEB_PORT="${WEB_PORT:-8080}"
 
 say() { printf '\n== %s\n' "$*"; }
 die() { printf '错误: %s\n' "$*" >&2; exit 1; }
@@ -41,46 +44,80 @@ usage() {
   tools/real_run.sh              按顺序启动，并开到 pickup
   tools/real_run.sh goto <点位>  栈已在跑时只发目标，例如 A1、C2、C2@90
   tools/real_run.sh <点位>       同上
-  tools/real_run.sh stop         停掉定位、导航、RViz、关节桥（不停 D435，不停域 21 的 W1）
+  tools/real_run.sh stop         停掉定位、导航、网页视图、关节桥（不停 D435，不停域 21 的 W1）
+  tools/real_run.sh url          打印网页视图地址
 
 日志: $LOG_DIR/
 EOF
 }
 
-stop_nodes() {
+# Every process this script stops (the D435 is left running on purpose). The view's
+# cell markers and robot_state_publisher are listed too: Humble's ros2 launch exits on
+# SIGTERM without stopping its children, so a launch killed that way leaves them behind.
+NODE_PATTERNS=(
+  apriltag_tile_localize
+  apriltag_tile_navigate
+  tile_nav_real.launch.py
+  tile_view_real.launch.py
+  apriltag_tile_web_view
+  apriltag_tile_cell_viz
+  tile_view_robot_state_publisher
+  w1_joint_bridge
+)
+
+# Signal the jobs started by start_domain0. Each runs in its own session, so its pid is
+# also its process group id. SIGINT goes to a ros2 launch alone (L), which forwards it to
+# its nodes once; ros2 run (G) does not forward, so its whole group gets it. Any other
+# signal goes to the whole group. A group is only signalled while it still contains the
+# job's own command, so a pid file from an old run never hits a process that reused it.
+signal_jobs() {
+  local sig="$1" job name mode pattern pid target
+  for job in localize:L:tile_nav_real.launch.py view:L:tile_view_real.launch.py \
+             rviz:L:tile_view_real.launch.py navigate:G:apriltag_tile_navigate bridge:G:w1_joint_bridge; do
+    IFS=: read -r name mode pattern <<<"$job"
+    pid="$(cat "$LOG_DIR/$name.pid" 2>/dev/null || true)"
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    pgrep -g "$pid" -f "$pattern" >/dev/null 2>&1 || continue
+    target="-$pid"
+    if [ "$sig" = INT ] && [ "$mode" = L ]; then
+      target="$pid"
+    fi
+    kill "-$sig" -- "$target" 2>/dev/null || true
+  done
+}
+
+signal_patterns() {
   local pattern
-  for pattern in \
-    apriltag_tile_localize \
-    apriltag_tile_navigate \
-    tile_nav_real.launch.py \
-    tile_view_real.launch.py \
-    w1_joint_bridge
-  do
-    pkill -f "$pattern" >/dev/null 2>&1 || true
+  for pattern in "${NODE_PATTERNS[@]}"; do
+    pkill "-$1" -f "$pattern" >/dev/null 2>&1 || true
   done
-  sleep 1
-  for pattern in \
-    apriltag_tile_localize \
-    apriltag_tile_navigate \
-    tile_nav_real.launch.py \
-    tile_view_real.launch.py \
-    w1_joint_bridge
-  do
-    pkill -f "$pattern" >/dev/null 2>&1 || true
+}
+
+wait_gone() {
+  local i
+  for i in $(seq 1 $(($1 * 2))); do
+    [ -z "$(leftover_nodes)" ] && return 0
+    sleep 0.5
   done
-  sleep 1
+  return 1
+}
+
+stop_nodes() {
+  # SIGINT first, once per node: what Ctrl-C would do, so every node shuts down cleanly.
+  signal_jobs INT
+  wait_gone 5 && return 0
+  # Processes from an older run, or not started by this script: by name.
+  signal_patterns INT
+  wait_gone 5 && return 0
+  signal_jobs TERM
+  signal_patterns TERM
+  wait_gone 5 || true
 }
 
 leftover_nodes() {
   local pattern leftovers=""
-  for pattern in \
-    apriltag_tile_localize \
-    apriltag_tile_navigate \
-    tile_nav_real.launch.py \
-    tile_view_real.launch.py \
-    w1_joint_bridge
-  do
-    if pgrep -af "$pattern" >/dev/null 2>&1; then
+  for pattern in "${NODE_PATTERNS[@]}"; do
+    if pgrep -f "$pattern" >/dev/null 2>&1; then
       leftovers="$leftovers $pattern"
     fi
   done
@@ -114,6 +151,9 @@ start_domain0() {
   local log="$LOG_DIR/${name}.log"
   : >"$log"
   (
+    # The node must not hold the bringup lock: a camera left running would
+    # otherwise block every later bringup.
+    exec 9>&-
     trap '' HUP
     set -euo pipefail
     cd "$ROOT"
@@ -125,7 +165,9 @@ start_domain0() {
       exit 1
     fi
     echo "confirmed ROS_DOMAIN_ID=${ROS_DOMAIN_ID} RMW=${RMW_IMPLEMENTATION}"
-    exec "$@"
+    # Own session: Ctrl-C in this terminal must not reach the nodes. This
+    # subshell is not a group leader, so setsid execs in place and the pid holds.
+    exec setsid -w "$@"
   ) >"$log" 2>&1 &
   local pid=$!
   echo "$pid" >"$LOG_DIR/${name}.pid"
@@ -253,16 +295,41 @@ for line in sys.stdin:
         continue
     print(json.dumps(data, ensure_ascii=False), flush=True)
     event = data.get("event")
-    name = data.get("goal")
-    if event not in ("arrived", "failed") or not isinstance(name, str):
+    if event not in ("arrived", "failed"):
         continue
-    if name.strip().casefold() != want:
+    # The navigator echoes the text it was sent as "request"; its "goal" is
+    # normalised (C2@090 -> C2@90, 1,2@90 -> 1,2). Builds without "request"
+    # are matched on the name.
+    request = data.get("request")
+    name = request if isinstance(request, str) else data.get("goal")
+    if not isinstance(name, str) or name.strip().casefold() != want:
         continue
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(event + "\n")
     sys.exit(0 if event == "arrived" else 2)
 sys.exit(1)
 ' "$1" "$2"
+}
+
+web_urls() {
+  local ip
+  for ip in $(hostname -I 2>/dev/null); do
+    case "$ip" in *:*) continue ;; esac   # IPv6: skip
+    echo "  http://$ip:$WEB_PORT/"
+  done
+}
+
+wait_web() {
+  local i
+  for i in $(seq 1 30); do
+    if python3 -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=2).read(1)' \
+        "http://127.0.0.1:$WEB_PORT/" >/dev/null 2>&1; then
+      return 0
+    fi
+    alive view || return 1
+    sleep 0.5
+  done
+  return 1
 }
 
 resolve_map() {
@@ -448,10 +515,8 @@ send_goal() {
     die "目标 $goal 没有发出去"
   fi
   local status=0
-  set +e
   wait "$watcher"
   status=$?
-  set -e
   if [ -f "$LOG_DIR/nav_result" ] && [ "$(cat "$LOG_DIR/nav_result")" = "arrived" ]; then
     echo "已到达 $goal。下一个点: tools/real_run.sh goto <点位>"
     return 0
@@ -478,7 +543,7 @@ bringup() {
   # Drop a domain inherited from the caller's shell. Children set their own.
   unset ROS_DOMAIN_ID
 
-  say "0. 停掉旧的定位、导航、RViz、关节桥"
+  say "0. 停掉旧的定位、导航、网页视图、关节桥"
   stop_nodes
   local left
   left="$(leftover_nodes)"
@@ -572,20 +637,18 @@ bringup() {
     die "没有同时拿到 AprilTag 和 world -> base_link。对准地板码后可 tools/real_run.sh stop 再来。"
   fi
 
-  say "5. RViz"
-  if [ -z "${DISPLAY:-}" ]; then
-    echo "没有 DISPLAY，跳过 RViz。有桌面时另开终端执行 tools/tile_view_real.sh（先 unset ROS_DOMAIN_ID 再 source tools/ros_env_real.sh）。"
+  say "5. 网页视图（不开 RViz）"
+  # Same markers and TF as RViz (tile_view_real.launch.py), served as a web page.
+  start_domain0 view "$ROOT/tools/tile_view_real.sh" \
+    rviz:=false web:=true "web_port:=$WEB_PORT" web_front_image:=none
+  wait_domain0_log view
+  if wait_web; then
+    echo "网页视图已开，在同一网络的手机/电脑浏览器打开:"
+    web_urls
   else
-    start_domain0 rviz "$ROOT/tools/tile_view_real.sh"
-    wait_domain0_log rviz
-    sleep 2
-    if ! alive rviz; then
-      echo "---- $LOG_DIR/rviz.log ----" >&2
-      tail -n 40 "$LOG_DIR/rviz.log" >&2 || true
-      echo "RViz 没留住。导航仍会继续。Fixed Frame 用 world。"
-    else
-      echo "RViz 已开。Fixed Frame 保持 world。"
-    fi
+    echo "---- $LOG_DIR/view.log ----" >&2
+    tail -n 40 "$LOG_DIR/view.log" >&2 || true
+    echo "网页视图没起来（端口 $WEB_PORT 被占用？）。导航仍会继续。"
   fi
 
   say "6. 导航到 pickup（不再开第二个 tile_nav）"
@@ -617,8 +680,9 @@ main() {
   local cmd="${1:-up}"
   case "$cmd" in
     -h|--help|help) usage ;;
+    url) web_urls ;;
     stop)
-      say "停止域 0 的定位、导航、RViz、关节桥"
+      say "停止域 0 的定位、导航、网页视图、关节桥"
       stop_nodes
       local left
       left="$(leftover_nodes)"

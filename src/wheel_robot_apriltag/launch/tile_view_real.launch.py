@@ -13,6 +13,10 @@ Topics drawn
     /apriltag/seen   camera -> tag lines per image: green used, orange refused  (localizer)
     /apriltag/odom, /apriltag/tag_fix, camera images
 
+Web page: ``web:=true`` also starts apriltag_tile_web_view, the same content
+at http://<robot-ip>:8080/ for any browser on the network; ``rviz:=false``
+leaves RViz out (no display needed). ``web_port`` picks the port.
+
 Robot model: copies the upper body from ``/joint_states`` (lift, waist, both
 arms) onto ``/tile_view/joint_states``. Wheel joints stay at 0. Needs the
 ``robot_description`` package (URDF + meshes); without it only the chassis
@@ -95,6 +99,24 @@ def _nodes(context, *args, **kwargs):
             ],
         )
     )
+    if LaunchConfiguration("web").perform(context).lower() == "true":
+        actions.append(
+            Node(
+                package="wheel_robot_apriltag",
+                executable="apriltag_tile_web_view",
+                output="screen",
+                parameters=[
+                    {
+                        "map_path": map_path,
+                        "urdf_path": urdf_path or "",
+                        "port": int(LaunchConfiguration("web_port").perform(context)),
+                        "joint_states": LaunchConfiguration("joint_states_in").perform(context),
+                        "d435_image": LaunchConfiguration("web_d435_image").perform(context),
+                        "front_image": LaunchConfiguration("web_front_image").perform(context),
+                    }
+                ],
+            )
+        )
     if LaunchConfiguration("rviz").perform(context).lower() == "true":
         share = get_package_share_directory("wheel_robot_apriltag")
         actions.append(
@@ -128,6 +150,12 @@ def generate_launch_description():
             DeclareLaunchArgument("slot_file", default_value="",
                                   description="planner YAML of the cartons to draw (empty: the 11-per-layer pattern)"),
             DeclareLaunchArgument("rviz", default_value="true"),
+            DeclareLaunchArgument("web", default_value="false",
+                                  description="true: also serve this view as a web page (apriltag_tile_web_view)"),
+            DeclareLaunchArgument("web_port", default_value="8080"),
+            DeclareLaunchArgument("web_d435_image", default_value="/camera/camera/color/image_raw"),
+            DeclareLaunchArgument("web_front_image", default_value="/driver/camera/camera_front/image/Data",
+                                  description="none: no chassis camera panel"),
             OpaqueFunction(function=_nodes),
         ]
     )
