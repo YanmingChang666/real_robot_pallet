@@ -7,3 +7,4 @@ __pycache__/
 bags/
 snaps/
 retarget_out/
+calib_watch_*/

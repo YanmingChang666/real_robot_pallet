@@ -1,0 +1,649 @@
+#!/usr/bin/env bash
+# One-shot real-robot bringup, then later goals without restarting.
+#
+#   tools/real_run.sh              # steps below, then drive to pickup
+#   tools/real_run.sh goto A1      # stack already up: publish one goal
+#   tools/real_run.sh A1           # same as goto
+#   tools/real_run.sh stop         # stop the domain-0 nodes this script starts
+#
+# Domain 0 processes always unset ROS_DOMAIN_ID before sourcing tools/ros_env_real.sh.
+# Torso activation is a separate process on FastRTPS domain 21. That environment
+# is never used to start the bridge, the localizer, or navigation.
+# The W1 driver (w1-robot, domain 21) is left running.
+#
+# Order:
+#   0. stop leftover localize / navigate / tile_nav / tile_view / joint bridge
+#   1. head D435 on domain 0 (reuse it if the image topic is already alive)
+#   2. activate the torso on domain 21 and require valid waist and lift feedback
+#   3. joint bridge on domain 0
+#   4. one AprilTag localizer (tools/tile_nav_d435.sh, navigate stays off)
+#   5. RViz (tools/tile_view_real.sh)
+#   6. one navigator, then the initial goal (pickup)
+#
+# Ctrl-C or closing the terminal stops this script only. Nodes keep running,
+# and a goal already sent keeps the chassis moving. Stop them with:
+#   tools/real_run.sh stop
+# The hardware e-stop is what stops the wheels immediately.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LOG_DIR="$ROOT/log/real_run"
+MAP_DEFAULT="$ROOT/maps/wheel_robot_floor_tags_1x1.json"
+W1_SETUP="/home/nvidia/w1-deploy/current/ros/install/setup.bash"
+NAV_TIMEOUT=600
+
+say() { printf '\n== %s\n' "$*"; }
+die() { printf '错误: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+用法:
+  tools/real_run.sh              按顺序启动，并开到 pickup
+  tools/real_run.sh goto <点位>  栈已在跑时只发目标，例如 A1、C2、C2@90
+  tools/real_run.sh <点位>       同上
+  tools/real_run.sh stop         停掉定位、导航、RViz、关节桥（不停 D435，不停域 21 的 W1）
+
+日志: $LOG_DIR/
+EOF
+}
+
+stop_nodes() {
+  local pattern
+  for pattern in \
+    apriltag_tile_localize \
+    apriltag_tile_navigate \
+    tile_nav_real.launch.py \
+    tile_view_real.launch.py \
+    w1_joint_bridge
+  do
+    pkill -f "$pattern" >/dev/null 2>&1 || true
+  done
+  sleep 1
+  for pattern in \
+    apriltag_tile_localize \
+    apriltag_tile_navigate \
+    tile_nav_real.launch.py \
+    tile_view_real.launch.py \
+    w1_joint_bridge
+  do
+    pkill -f "$pattern" >/dev/null 2>&1 || true
+  done
+  sleep 1
+}
+
+leftover_nodes() {
+  local pattern leftovers=""
+  for pattern in \
+    apriltag_tile_localize \
+    apriltag_tile_navigate \
+    tile_nav_real.launch.py \
+    tile_view_real.launch.py \
+    w1_joint_bridge
+  do
+    if pgrep -af "$pattern" >/dev/null 2>&1; then
+      leftovers="$leftovers $pattern"
+    fi
+  done
+  printf '%s' "$leftovers"
+}
+
+# Domain 0 command. The subshell unsets ROS_DOMAIN_ID even if this script was
+# started from the domain-21 terminal.
+run_domain0() {
+  (
+    set -euo pipefail
+    cd "$ROOT"
+    unset ROS_DOMAIN_ID
+    # shellcheck disable=SC1091
+    source "$ROOT/tools/ros_env_real.sh" >/dev/null
+    if [ "${ROS_DOMAIN_ID:-}" != "0" ]; then
+      echo "域 0 命令实际在 ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-unset}，已中止" >&2
+      exit 1
+    fi
+    if [ "${RMW_IMPLEMENTATION:-}" != "rmw_cyclonedds_cpp" ]; then
+      echo "域 0 命令的 RMW=${RMW_IMPLEMENTATION:-unset}，应为 rmw_cyclonedds_cpp" >&2
+      exit 1
+    fi
+    "$@"
+  )
+}
+
+start_domain0() {
+  local name="$1"
+  shift
+  local log="$LOG_DIR/${name}.log"
+  : >"$log"
+  (
+    trap '' HUP
+    set -euo pipefail
+    cd "$ROOT"
+    unset ROS_DOMAIN_ID
+    # shellcheck disable=SC1091
+    source "$ROOT/tools/ros_env_real.sh"
+    if [ "${ROS_DOMAIN_ID:-}" != "0" ]; then
+      echo "拒绝启动 ${name}: ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-unset}" >&2
+      exit 1
+    fi
+    echo "confirmed ROS_DOMAIN_ID=${ROS_DOMAIN_ID} RMW=${RMW_IMPLEMENTATION}"
+    exec "$@"
+  ) >"$log" 2>&1 &
+  local pid=$!
+  echo "$pid" >"$LOG_DIR/${name}.pid"
+  printf '  %s pid=%s  日志 %s\n' "$name" "$pid" "$log"
+}
+
+wait_domain0_log() {
+  local name="$1"
+  local log="$LOG_DIR/${name}.log"
+  local pid
+  pid="$(cat "$LOG_DIR/${name}.pid")"
+  local i
+  for i in $(seq 1 40); do
+    if grep -q 'confirmed ROS_DOMAIN_ID=0 ' "$log" 2>/dev/null; then
+      return 0
+    fi
+    if grep -q '拒绝启动' "$log" 2>/dev/null; then
+      echo "---- $log ----" >&2
+      cat "$log" >&2
+      die "$name 没有停在域 0"
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "---- $log ----" >&2
+      tail -n 60 "$log" >&2 || true
+      die "$name 启动后退出了"
+    fi
+    sleep 0.25
+  done
+  echo "---- $log ----" >&2
+  tail -n 40 "$log" >&2 || true
+  die "$name 的日志里没有 ROS_DOMAIN_ID=0"
+}
+
+alive() {
+  local name="$1"
+  local pid
+  pid="$(cat "$LOG_DIR/${name}.pid" 2>/dev/null || true)"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+goal_ok() {
+  python3 -c 'import re,sys; g=sys.argv[1]; sys.exit(0 if g.strip() and re.fullmatch(r"[A-Za-z0-9_@.,+\- ]+", g) else 1)' "$1"
+}
+
+body_flags_ok() {
+  python3 -c '
+import json, sys
+raw = sys.argv[1].strip()
+if not raw:
+    sys.exit(1)
+try:
+    data = json.loads(raw)
+    if isinstance(data, str):
+        data = json.loads(data)
+except json.JSONDecodeError:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+waist = data.get("waist") if isinstance(data.get("waist"), dict) else {}
+lift = data.get("lift") if isinstance(data.get("lift"), dict) else {}
+tilt, yaw, lift_ok = waist.get("tilt_valid"), waist.get("yaw_valid"), lift.get("feedback_valid")
+print(f"tilt_valid={tilt} yaw_valid={yaw} lift.feedback_valid={lift_ok}")
+sys.exit(0 if tilt is True and yaw is True and lift_ok is True else 1)
+' "$1"
+}
+
+joint_names_ok() {
+  python3 -c '
+import re, sys
+names = set(re.findall(r"[A-Za-z][A-Za-z0-9_]*", sys.stdin.read()))
+need = ["linear_Link", "waist_pitch_Link", "waist_yaw_Link"]
+need += [f"Link{i}_L_joint" for i in range(1, 8)]
+need += [f"Link{i}_R_joint" for i in range(1, 8)]
+missing = [item for item in need if item not in names]
+if missing:
+    print("缺少: " + ", ".join(missing))
+    sys.exit(1)
+print("关节名齐全: linear_Link, waist_pitch_Link, waist_yaw_Link, Link1..7 左右臂")
+' 
+}
+
+status_has_tags() {
+  python3 -c '
+import json, sys
+raw = sys.argv[1].strip()
+if not raw:
+    sys.exit(1)
+try:
+    data = json.loads(raw)
+    if isinstance(data, str):
+        data = json.loads(data)
+except json.JSONDecodeError:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+seen = data.get("seen") or []
+print("seen=" + ",".join(str(item) for item in seen))
+sys.exit(0 if seen else 1)
+' "$1"
+}
+
+service_succeeded() {
+  python3 -c '
+import sys
+text = sys.stdin.read()
+ok = ("success=True" in text) or ("success: true" in text) or ("success: True" in text)
+sys.exit(0 if ok else 1)
+'
+}
+
+nav_matches() {
+  # stdin: nav_status JSON lines. argv: goal, result file.
+  python3 -c '
+import json, sys
+goal, path = sys.argv[1], sys.argv[2]
+want = goal.strip().casefold()
+for line in sys.stdin:
+    line = line.strip()
+    if not line or line == "---":
+        continue
+    try:
+        data = json.loads(line)
+    except json.JSONDecodeError:
+        print(line, flush=True)
+        continue
+    print(json.dumps(data, ensure_ascii=False), flush=True)
+    event = data.get("event")
+    name = data.get("goal")
+    if event not in ("arrived", "failed") or not isinstance(name, str):
+        continue
+    if name.strip().casefold() != want:
+        continue
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(event + "\n")
+    sys.exit(0 if event == "arrived" else 2)
+sys.exit(1)
+' "$1" "$2"
+}
+
+resolve_map() {
+  # shellcheck disable=SC1091
+  source "$ROOT/tools/tag_map.sh"
+  if [ ! -f "$MAP" ]; then
+    die "地图不存在: $MAP"
+  fi
+  RESOLVED_MAP="$MAP"
+}
+
+# ros2 run's own command line also contains the node name. Count the executable
+# path (.../lib/<pkg>/<node>) so one navigator is not reported as two.
+count_matching() {
+  local pattern="$1"
+  local lines
+  lines="$(pgrep -af "$pattern" 2>/dev/null || true)"
+  if [ -z "$lines" ]; then
+    echo 0
+    return
+  fi
+  printf '%s\n' "$lines" | grep -v -e 'pgrep' -e 'real_run.sh' -e 'ros2 run ' | wc -l | tr -d '[:space:]'
+  printf '\n'
+}
+
+activate_torso() {
+  (
+    set +u
+    unset CYCLONEDDS_URI
+    unset ROS_DOMAIN_ID
+    export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    export ROS_DOMAIN_ID=21
+    # shellcheck disable=SC1091
+    source /opt/ros/humble/setup.bash
+    # shellcheck disable=SC1091
+    source "$W1_SETUP"
+    set -u
+    if [ "${ROS_DOMAIN_ID:-}" != "21" ] || [ -n "${CYCLONEDDS_URI:-}" ]; then
+      echo "躯干激活环境不对: ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-unset} CYCLONEDDS_URI=${CYCLONEDDS_URI:-}" >&2
+      exit 1
+    fi
+    if [ "${RMW_IMPLEMENTATION:-}" != "rmw_fastrtps_cpp" ]; then
+      echo "躯干激活 RMW=${RMW_IMPLEMENTATION:-unset}，应为 rmw_fastrtps_cpp" >&2
+      exit 1
+    fi
+    timeout 40 ros2 service call /W1/body/activate std_srvs/srv/Trigger '{}'
+  )
+}
+
+wait_camera() {
+  local output deadline=$((SECONDS + 70))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    output="$(run_domain0 timeout 4 ros2 topic hz /camera/camera/color/image_raw --window 2 2>&1 || true)"
+    if printf '%s\n' "$output" | grep -q 'average rate'; then
+      printf '%s\n' "$output" | grep 'average rate' | head -1
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+wait_joints() {
+  local output="" deadline=$((SECONDS + 25))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    output="$(run_domain0 timeout 4 ros2 topic echo /joint_states --once --field name 2>/dev/null || true)"
+    if printf '%s\n' "$output" | joint_names_ok >/dev/null; then
+      printf '%s\n' "$output" | joint_names_ok
+      return 0
+    fi
+    sleep 1
+  done
+  printf '%s\n' "$output" | joint_names_ok || true
+  return 1
+}
+
+wait_fix() {
+  local output="" tf="" skips_at_fix=0 skips_after=0
+  local log="$LOG_DIR/localize.log"
+  local deadline=$((SECONDS + 90))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if grep -q 'another localizer' "$log" 2>/dev/null; then
+      die "定位日志出现 another localizer。先 tools/real_run.sh stop，确认没有第二个定位。"
+    fi
+    output="$(run_domain0 timeout 5 ros2 topic echo /apriltag/status --once --field data 2>/dev/null || true)"
+    if status_has_tags "$output" >"$LOG_DIR/seen.txt" 2>/dev/null; then
+      cat "$LOG_DIR/seen.txt"
+      skips_at_fix="$(grep -c 'skipping D435 images' "$log" 2>/dev/null || true)"
+      skips_at_fix="${skips_at_fix:-0}"
+      tf="$(run_domain0 timeout 8 ros2 run tf2_ros tf2_echo world base_link 2>&1 || true)"
+      if printf '%s\n' "$tf" | grep -q 'Translation'; then
+        printf '%s\n' "$tf" | awk 'BEGIN{p=0} /Translation/{p=1} p{print} p&&/Rotation/{c++; if(c==2) exit}'
+        sleep 6
+        if grep -q 'another localizer' "$log"; then
+          die "定位日志出现 another localizer。"
+        fi
+        skips_after="$(grep -c 'skipping D435 images' "$log" 2>/dev/null || true)"
+        skips_after="${skips_after:-0}"
+        if [ "$skips_after" -gt "$skips_at_fix" ]; then
+          die "已经有位姿之后仍在 skipping D435 images。看 $log"
+        fi
+        if [ "$skips_at_fix" -gt 0 ]; then
+          echo "启动瞬间有过 skipping D435 images，之后没有再出现。"
+        fi
+        return 0
+      fi
+      echo "看到码了，world -> base_link 还没有，继续等。"
+    elif [ $((SECONDS % 10)) -lt 2 ]; then
+      echo "还没有 AprilTag。把头顶相机对准地板码。"
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+wait_navigator_ready() {
+  local i
+  local log="$LOG_DIR/navigate.log"
+  for i in $(seq 1 40); do
+    if grep -q 'Localized at' "$log" 2>/dev/null; then
+      grep 'Localized at' "$log" | tail -1
+      return 0
+    fi
+    if ! alive navigate; then
+      echo "---- $log ----" >&2
+      tail -n 80 "$log" >&2 || true
+      die "导航进程退出了"
+    fi
+    sleep 1
+  done
+  echo "---- $log ----" >&2
+  tail -n 40 "$log" >&2 || true
+  die "导航 40 秒内没有定位到位姿"
+}
+
+publish_goal() {
+  local goal="$1"
+  say "发送目标 $goal"
+  run_domain0 ros2 topic pub --once /apriltag/goto_name std_msgs/msg/String "{data: '$goal'}"
+}
+
+watch_goal() {
+  local goal="$1"
+  local result="$LOG_DIR/nav_result"
+  rm -f "$result"
+  (
+    set -euo pipefail
+    cd "$ROOT"
+    unset ROS_DOMAIN_ID
+    # shellcheck disable=SC1091
+    source "$ROOT/tools/ros_env_real.sh" >/dev/null
+    [ "${ROS_DOMAIN_ID:-}" = "0" ]
+    timeout "$NAV_TIMEOUT" ros2 topic echo /apriltag/nav_status --field data
+  ) | nav_matches "$goal" "$result"
+}
+
+send_goal() {
+  local goal="$1"
+  goal_ok "$goal" || die "点位只能包含字母、数字、_ @ . , + - 和空格: $goal"
+  local nav_count
+  nav_count="$(count_matching '/apriltag_tile_navigate')"
+  if [ "$nav_count" -eq 0 ]; then
+    die "导航没在跑。先执行 tools/real_run.sh ，到点之后再发 $goal"
+  fi
+  if [ "$nav_count" -gt 1 ]; then
+    die "有 $nav_count 个 apriltag_tile_navigate。先 tools/real_run.sh stop"
+  fi
+  local launch_count
+  launch_count="$(count_matching 'tile_nav_real.launch.py')"
+  if [ "$launch_count" -gt 1 ]; then
+    die "有 $launch_count 个 tile_nav_real，不能导航"
+  fi
+  if pgrep -af 'cmd_vel_motor|teleop_twist_keyboard' >/dev/null 2>&1; then
+    die "cmd_vel_motor 或键盘遥控还在。先停掉，否则会和导航抢方向盘"
+  fi
+
+  watch_goal "$goal" &
+  local watcher=$!
+  sleep 2
+  if ! publish_goal "$goal"; then
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
+    die "目标 $goal 没有发出去"
+  fi
+  local status=0
+  set +e
+  wait "$watcher"
+  status=$?
+  set -e
+  if [ -f "$LOG_DIR/nav_result" ] && [ "$(cat "$LOG_DIR/nav_result")" = "arrived" ]; then
+    echo "已到达 $goal。下一个点: tools/real_run.sh goto <点位>"
+    return 0
+  fi
+  if [ -f "$LOG_DIR/nav_result" ] && [ "$(cat "$LOG_DIR/nav_result")" = "failed" ]; then
+    die "目标 $goal 失败。导航还在，看 $LOG_DIR/navigate.log 后可以再发一次"
+  fi
+  die "等了 ${NAV_TIMEOUT} 秒还没有 $goal 的 arrived/failed（watch=$status）。导航还在。"
+}
+
+bringup() {
+  mkdir -p "$LOG_DIR"
+  exec 9>"$LOG_DIR/bringup.lock"
+  if ! flock -n 9; then
+    die "另一个 tools/real_run.sh 正在启动"
+  fi
+  if [ ! -f "$ROOT/install/setup.bash" ]; then
+    die "没有 $ROOT/install/setup.bash ，先在这个工作空间 colcon build"
+  fi
+  if [ ! -f "$W1_SETUP" ]; then
+    die "没有 $W1_SETUP"
+  fi
+
+  # Drop a domain inherited from the caller's shell. Children set their own.
+  unset ROS_DOMAIN_ID
+
+  say "0. 停掉旧的定位、导航、RViz、关节桥"
+  stop_nodes
+  local left
+  left="$(leftover_nodes)"
+  if [ -n "$left" ]; then
+    die "这些进程还在:$left"
+  fi
+  echo "域 21 上的 W1 驱动保持不动。D435 如果已经在出图，后面会接着用。"
+
+  say "1. 头顶 D435（域 0）"
+  if run_domain0 timeout 8 ros2 topic hz /camera/camera/color/image_raw --window 3 2>&1 | grep -q 'average rate'; then
+    echo "彩色图已经在发，不重复启动 rs_launch.py。"
+  else
+    if pgrep -af 'rs_launch.py' >/dev/null 2>&1; then
+      die "rs_launch.py 在跑，但域 0 看不到 /camera/camera/color/image_raw。先 pkill -f rs_launch.py 再重新执行。"
+    fi
+    start_domain0 camera \
+      ros2 launch realsense2_camera rs_launch.py \
+      rgb_camera.color_profile:=1280,720,30 \
+      depth_module.depth_profile:=1280,720,15 \
+      align_depth.enable:=true \
+      enable_color:=true \
+      enable_depth:=true
+    wait_domain0_log camera
+    if ! wait_camera; then
+      echo "---- $LOG_DIR/camera.log ----" >&2
+      tail -n 40 "$LOG_DIR/camera.log" >&2 || true
+      die "约 70 秒内没有 /camera/camera/color/image_raw"
+    fi
+  fi
+
+  say "2. 激活躯干（单独的域 21 进程，用完即退）"
+  local service_out
+  service_out="$(activate_torso 2>&1)" || {
+    printf '%s\n' "$service_out" >&2
+    die "激活躯干失败。这个失败不会把域 21 留在当前脚本里。"
+  }
+  printf '%s\n' "$service_out"
+  if ! printf '%s\n' "$service_out" | service_succeeded; then
+    die "/W1/body/activate 没有 success=True"
+  fi
+  local state_out="" flags=1 i
+  for i in $(seq 1 15); do
+    state_out="$(
+      set +u
+      unset CYCLONEDDS_URI
+      unset ROS_DOMAIN_ID
+      export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      export ROS_DOMAIN_ID=21
+      # shellcheck disable=SC1091
+      source /opt/ros/humble/setup.bash
+      # shellcheck disable=SC1091
+      source "$W1_SETUP"
+      timeout 8 ros2 topic echo /W1/body/state --once --field data
+    )" || state_out=""
+    if [ -n "$state_out" ] && flags_text="$(body_flags_ok "$state_out")"; then
+      echo "$flags_text"
+      flags=0
+      break
+    fi
+    sleep 1
+  done
+  if [ "$flags" -ne 0 ]; then
+    echo "最后一帧状态:" >&2
+    printf '%s\n' "$state_out" >&2
+    die "tilt_valid、yaw_valid、lift.feedback_valid 没有都是 true"
+  fi
+
+  say "3. 关节桥（新进程，域 0）"
+  start_domain0 bridge "$ROOT/tools/w1_joint_bridge.sh"
+  wait_domain0_log bridge
+  if ! grep -q 'ROS_DOMAIN_ID=0' "$LOG_DIR/bridge.log"; then
+    die "关节桥日志里不是 ROS_DOMAIN_ID=0"
+  fi
+  if ! wait_joints; then
+    echo "---- $LOG_DIR/bridge.log ----" >&2
+    tail -n 40 "$LOG_DIR/bridge.log" >&2 || true
+    die "/joint_states 里没有躯干和左右臂关节名"
+  fi
+
+  say "4. 定位（只开一个 tile_nav，导航先不开）"
+  echo "确认头顶相机对准地板 AprilTag。"
+  resolve_map
+  start_domain0 localize "$ROOT/tools/tile_nav_d435.sh"
+  wait_domain0_log localize
+  if [ "$(count_matching 'tile_nav_real.launch.py')" -ne 1 ]; then
+    die "tile_nav_real 不是恰好一个"
+  fi
+  if ! wait_fix; then
+    echo "---- $LOG_DIR/localize.log ----" >&2
+    tail -n 50 "$LOG_DIR/localize.log" >&2 || true
+    die "没有同时拿到 AprilTag 和 world -> base_link。对准地板码后可 tools/real_run.sh stop 再来。"
+  fi
+
+  say "5. RViz"
+  if [ -z "${DISPLAY:-}" ]; then
+    echo "没有 DISPLAY，跳过 RViz。有桌面时另开终端执行 tools/tile_view_real.sh（先 unset ROS_DOMAIN_ID 再 source tools/ros_env_real.sh）。"
+  else
+    start_domain0 rviz "$ROOT/tools/tile_view_real.sh"
+    wait_domain0_log rviz
+    sleep 2
+    if ! alive rviz; then
+      echo "---- $LOG_DIR/rviz.log ----" >&2
+      tail -n 40 "$LOG_DIR/rviz.log" >&2 || true
+      echo "RViz 没留住。导航仍会继续。Fixed Frame 用 world。"
+    else
+      echo "RViz 已开。Fixed Frame 保持 world。"
+    fi
+  fi
+
+  say "6. 导航到 pickup（不再开第二个 tile_nav）"
+  if [ "$(count_matching 'tile_nav_real.launch.py')" -ne 1 ]; then
+    die "tile_nav 数量不对，拒绝启动导航"
+  fi
+  if pgrep -af 'cmd_vel_motor|teleop_twist_keyboard' >/dev/null 2>&1; then
+    die "cmd_vel_motor 或键盘遥控还在，拒绝导航"
+  fi
+  start_domain0 navigate \
+    ros2 run wheel_robot_apriltag apriltag_tile_navigate --ros-args \
+    -p "map_path:=$RESOLVED_MAP" \
+    -p execute:=true \
+    -p manual_move:=true \
+    -p serve:=true
+  wait_domain0_log navigate
+  if [ "$(count_matching '/apriltag_tile_navigate')" -ne 1 ]; then
+    pgrep -af '/apriltag_tile_navigate' >&2 || true
+    die "apriltag_tile_navigate 不是恰好一个"
+  fi
+  wait_navigator_ready
+  echo "底盘将开到 pickup（世界坐标约 (0.054, -1.6)，朝向 0）。急停用车上急停。"
+  send_goal pickup
+  echo "栈留着。之后只发点位: tools/real_run.sh goto A1"
+  echo "日志目录: $LOG_DIR"
+}
+
+main() {
+  local cmd="${1:-up}"
+  case "$cmd" in
+    -h|--help|help) usage ;;
+    stop)
+      say "停止域 0 的定位、导航、RViz、关节桥"
+      stop_nodes
+      local left
+      left="$(leftover_nodes)"
+      if [ -n "$left" ]; then
+        die "还在:$left"
+      fi
+      echo "已停。D435 和域 21 的 W1 驱动没动。"
+      ;;
+    up)
+      [ "$#" -eq 0 ] || [ "$#" -eq 1 ] || die "启动不要带参数。到了 pickup 之后用 tools/real_run.sh goto <点位>"
+      bringup
+      ;;
+    goto)
+      [ "$#" -eq 2 ] || die "用法: tools/real_run.sh goto <点位>"
+      mkdir -p "$LOG_DIR"
+      unset ROS_DOMAIN_ID
+      send_goal "$2"
+      ;;
+    *)
+      [ "$#" -eq 1 ] || die "用法见 tools/real_run.sh help"
+      mkdir -p "$LOG_DIR"
+      unset ROS_DOMAIN_ID
+      send_goal "$1"
+      ;;
+  esac
+}
+
+main "$@"
