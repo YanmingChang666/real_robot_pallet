@@ -13,8 +13,8 @@
 # The W1 driver (w1-robot, domain 21) is left running.
 #
 # Order:
-#   0. stop leftover localize / navigate / tile_nav / tile_view / joint bridge
-#   1. head D435 on domain 0 (reuse it if the image topic is already alive)
+#   0. stop leftover localize / navigate / tile_nav / tile_view / joint bridge / D435
+#   1. head D435 on domain 0
 #   2. activate the torso on domain 21 and require valid waist and lift feedback
 #   3. joint bridge on domain 0
 #   4. one AprilTag localizer (tools/tile_nav_d435.sh, navigate stays off)
@@ -44,16 +44,17 @@ usage() {
   tools/real_run.sh              按顺序启动，并开到 pickup
   tools/real_run.sh goto <点位>  栈已在跑时只发目标，例如 A1、C2、C2@90
   tools/real_run.sh <点位>       同上
-  tools/real_run.sh stop         停掉定位、导航、网页视图、关节桥（不停 D435，不停域 21 的 W1）
+  tools/real_run.sh stop         停掉定位、导航、网页视图、关节桥、头顶 D435（不停域 21 的 W1）
   tools/real_run.sh url          打印网页视图地址
 
 日志: $LOG_DIR/
 EOF
 }
 
-# Every process this script stops (the D435 is left running on purpose). The view's
-# cell markers and robot_state_publisher are listed too: Humble's ros2 launch exits on
-# SIGTERM without stopping its children, so a launch killed that way leaves them behind.
+# Every process this script stops. The view's cell markers and robot_state_publisher
+# are listed too: Humble's ros2 launch exits on SIGTERM without stopping its children,
+# so a launch killed that way leaves them behind. realsense2_camera_node is the child
+# of rs_launch.py and does not have that name on its command line.
 NODE_PATTERNS=(
   apriltag_tile_localize
   apriltag_tile_navigate
@@ -63,6 +64,8 @@ NODE_PATTERNS=(
   apriltag_tile_cell_viz
   tile_view_robot_state_publisher
   w1_joint_bridge
+  rs_launch.py
+  realsense2_camera_node
 )
 
 # Signal the jobs started by start_domain0. Each runs in its own session, so its pid is
@@ -73,7 +76,8 @@ NODE_PATTERNS=(
 signal_jobs() {
   local sig="$1" job name mode pattern pid target
   for job in localize:L:tile_nav_real.launch.py view:L:tile_view_real.launch.py \
-             rviz:L:tile_view_real.launch.py navigate:G:apriltag_tile_navigate bridge:G:w1_joint_bridge; do
+             rviz:L:tile_view_real.launch.py navigate:G:apriltag_tile_navigate bridge:G:w1_joint_bridge \
+             camera:L:rs_launch.py; do
     IFS=: read -r name mode pattern <<<"$job"
     pid="$(cat "$LOG_DIR/$name.pid" 2>/dev/null || true)"
     case "$pid" in ''|*[!0-9]*) continue ;; esac
@@ -212,26 +216,41 @@ goal_ok() {
   python3 -c 'import re,sys; g=sys.argv[1]; sys.exit(0 if g.strip() and re.fullmatch(r"[A-Za-z0-9_@.,+\- ]+", g) else 1)' "$1"
 }
 
-body_flags_ok() {
+# ros2 topic echo --field still appends a YAML document separator.
+json_payload() {
   python3 -c '
 import json, sys
 raw = sys.argv[1].strip()
+raw = "\n".join(line for line in raw.splitlines() if line.strip() != "---").strip()
 if not raw:
     sys.exit(1)
 try:
     data = json.loads(raw)
-    if isinstance(data, str):
-        data = json.loads(data)
 except json.JSONDecodeError:
-    sys.exit(1)
+    start, end = raw.find("{"), raw.rfind("}")
+    if start < 0 or end <= start:
+        sys.exit(1)
+    data = json.loads(raw[start:end + 1])
+if isinstance(data, str):
+    data = json.loads(data)
 if not isinstance(data, dict):
     sys.exit(1)
+sys.stdout.write(json.dumps(data))
+' "$1"
+}
+
+body_flags_ok() {
+  local payload
+  payload="$(json_payload "$1")" || return 1
+  python3 -c '
+import json, sys
+data = json.loads(sys.argv[1])
 waist = data.get("waist") if isinstance(data.get("waist"), dict) else {}
 lift = data.get("lift") if isinstance(data.get("lift"), dict) else {}
 tilt, yaw, lift_ok = waist.get("tilt_valid"), waist.get("yaw_valid"), lift.get("feedback_valid")
 print(f"tilt_valid={tilt} yaw_valid={yaw} lift.feedback_valid={lift_ok}")
 sys.exit(0 if tilt is True and yaw is True and lift_ok is True else 1)
-' "$1"
+' "$payload"
 }
 
 joint_names_ok() {
@@ -250,23 +269,15 @@ print("关节名齐全: linear_Link, waist_pitch_Link, waist_yaw_Link, Link1..7 
 }
 
 status_has_tags() {
+  local payload
+  payload="$(json_payload "$1")" || return 1
   python3 -c '
 import json, sys
-raw = sys.argv[1].strip()
-if not raw:
-    sys.exit(1)
-try:
-    data = json.loads(raw)
-    if isinstance(data, str):
-        data = json.loads(data)
-except json.JSONDecodeError:
-    sys.exit(1)
-if not isinstance(data, dict):
-    sys.exit(1)
+data = json.loads(sys.argv[1])
 seen = data.get("seen") or []
 print("seen=" + ",".join(str(item) for item in seen))
 sys.exit(0 if seen else 1)
-' "$1"
+' "$payload"
 }
 
 service_succeeded() {
@@ -353,6 +364,27 @@ count_matching() {
   fi
   printf '%s\n' "$lines" | grep -v -e 'pgrep' -e 'real_run.sh' -e 'ros2 run ' | wc -l | tr -d '[:space:]'
   printf '\n'
+}
+
+# The domain line is logged before exec, so the launch/node command may not
+# be visible for a moment after wait_domain0_log returns.
+wait_one() {
+  local pattern="$1"
+  local label="$2"
+  local i count
+  for i in $(seq 1 20); do
+    count="$(count_matching "$pattern")"
+    if [ "$count" -eq 1 ]; then
+      return 0
+    fi
+    if [ "$count" -gt 1 ]; then
+      pgrep -af "$pattern" >&2 || true
+      die "$label 有 $count 个，只要一个"
+    fi
+    sleep 0.25
+  done
+  pgrep -af "$pattern" >&2 || true
+  die "$label 没有起来"
 }
 
 activate_torso() {
@@ -543,21 +575,21 @@ bringup() {
   # Drop a domain inherited from the caller's shell. Children set their own.
   unset ROS_DOMAIN_ID
 
-  say "0. 停掉旧的定位、导航、网页视图、关节桥"
+  say "0. 停掉旧的定位、导航、网页视图、关节桥、头顶 D435"
   stop_nodes
   local left
   left="$(leftover_nodes)"
   if [ -n "$left" ]; then
     die "这些进程还在:$left"
   fi
-  echo "域 21 上的 W1 驱动保持不动。D435 如果已经在出图，后面会接着用。"
+  echo "域 21 上的 W1 驱动保持不动。旧的 rs_launch.py 已停，接下来重新打开头顶 D435。"
 
   say "1. 头顶 D435（域 0）"
   if run_domain0 timeout 8 ros2 topic hz /camera/camera/color/image_raw --window 3 2>&1 | grep -q 'average rate'; then
     echo "彩色图已经在发，不重复启动 rs_launch.py。"
   else
-    if pgrep -af 'rs_launch.py' >/dev/null 2>&1; then
-      die "rs_launch.py 在跑，但域 0 看不到 /camera/camera/color/image_raw。先 pkill -f rs_launch.py 再重新执行。"
+    if pgrep -f 'rs_launch.py' >/dev/null 2>&1; then
+      die "rs_launch.py 还在，但域 0 看不到 /camera/camera/color/image_raw。执行 tools/real_run.sh stop 后再启动。"
     fi
     start_domain0 camera \
       ros2 launch realsense2_camera rs_launch.py \
@@ -628,9 +660,7 @@ bringup() {
   resolve_map
   start_domain0 localize "$ROOT/tools/tile_nav_d435.sh"
   wait_domain0_log localize
-  if [ "$(count_matching 'tile_nav_real.launch.py')" -ne 1 ]; then
-    die "tile_nav_real 不是恰好一个"
-  fi
+  wait_one 'tile_nav_real.launch.py' 'tile_nav_real'
   if ! wait_fix; then
     echo "---- $LOG_DIR/localize.log ----" >&2
     tail -n 50 "$LOG_DIR/localize.log" >&2 || true
@@ -652,9 +682,7 @@ bringup() {
   fi
 
   say "6. 导航到 pickup（不再开第二个 tile_nav）"
-  if [ "$(count_matching 'tile_nav_real.launch.py')" -ne 1 ]; then
-    die "tile_nav 数量不对，拒绝启动导航"
-  fi
+  wait_one 'tile_nav_real.launch.py' 'tile_nav_real'
   if pgrep -af 'cmd_vel_motor|teleop_twist_keyboard' >/dev/null 2>&1; then
     die "cmd_vel_motor 或键盘遥控还在，拒绝导航"
   fi
@@ -665,10 +693,7 @@ bringup() {
     -p manual_move:=true \
     -p serve:=true
   wait_domain0_log navigate
-  if [ "$(count_matching '/apriltag_tile_navigate')" -ne 1 ]; then
-    pgrep -af '/apriltag_tile_navigate' >&2 || true
-    die "apriltag_tile_navigate 不是恰好一个"
-  fi
+  wait_one '/apriltag_tile_navigate' 'apriltag_tile_navigate'
   wait_navigator_ready
   echo "底盘将开到 pickup（世界坐标约 (0.054, -1.6)，朝向 0）。急停用车上急停。"
   send_goal pickup
@@ -682,14 +707,14 @@ main() {
     -h|--help|help) usage ;;
     url) web_urls ;;
     stop)
-      say "停止域 0 的定位、导航、网页视图、关节桥"
+      say "停止域 0 的定位、导航、网页视图、关节桥、头顶 D435"
       stop_nodes
       local left
       left="$(leftover_nodes)"
       if [ -n "$left" ]; then
         die "还在:$left"
       fi
-      echo "已停。D435 和域 21 的 W1 驱动没动。"
+      echo "已停。域 21 的 W1 驱动没动。"
       ;;
     up)
       [ "$#" -eq 0 ] || [ "$#" -eq 1 ] || die "启动不要带参数。到了 pickup 之后用 tools/real_run.sh goto <点位>"
