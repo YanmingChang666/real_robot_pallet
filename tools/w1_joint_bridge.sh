@@ -2,7 +2,7 @@
 # Read-only bridge: W1 arm / waist / lift JSON -> /joint_states for RViz.
 # Does not enable servos or send joint targets.
 #
-# The W1 drivers stay on FastRTPS domain 21. This script stays on the navigation
+# The W1 drivers stay on FastRTPS domain 23. This script stays on the navigation
 # CycloneDDS domain and only publishes sensor_msgs/JointState.
 #
 #     source tools/ros_env_real.sh   # optional; this script sources it
