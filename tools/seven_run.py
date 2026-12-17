@@ -19,6 +19,7 @@ first failure and prints the --start to resume from.
     tools/seven_run.sh --start 2-1                  # from layer 2, carton 1
     tools/seven_run.sh --layers 1 --done-topic /arm_done
     tools/seven_run.sh --plan src/wheel_robot_stack/config/seven_v2_place_poses.yaml   # the v2 layout
+    tools/seven_run.sh --plan src/wheel_robot_stack/config/seven_v3_place_poses.yaml --layers 1-9   # v3: 5 per layer, west + far stops
 
 Run no other retarget_stack at the same time (it would answer the same arrival
 with the wrong layer's joints).
@@ -48,6 +49,15 @@ def plan(path, layers, start):
     return out
 
 
+def parse_layers(text):
+    """"1,2,3" or "1-9" or "1-3,7" -> {layer numbers}."""
+    out = set()
+    for part in text.split(","):
+        first, _, last = part.strip().partition("-")
+        out.update(range(int(first), int(last or first) + 1))
+    return out
+
+
 def layer_file(plan_path, layer):
     """seven_place_poses.yaml -> seven_layer<N>_place_poses.yaml (seven_v2_... -> seven_v2_layer<N>_...)."""
     p = Path(plan_path)
@@ -57,7 +67,7 @@ def layer_file(plan_path, layer):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--plan", default=str(CONFIG / "seven_place_poses.yaml"))
-    parser.add_argument("--layers", default="1,2,3")
+    parser.add_argument("--layers", default="1,2,3", help='layers to run: "1,2,3", "1-9", "4-6"')
     parser.add_argument("--start", default="", help="layer-carton to start at, e.g. 2-4")
     parser.add_argument("--dry-run", action="store_true", help="print the goals only")
     parser.add_argument("--no-retarget", dest="retarget", action="store_false",
@@ -68,7 +78,7 @@ def main():
     args = parser.parse_args()
     args.plan = str(Path(args.plan).resolve())
     again = "tools/seven_run.sh" + ("" if Path(args.plan) == CONFIG / "seven_place_poses.yaml" else f" --plan {args.plan}")
-    boxes = plan(args.plan, {int(v) for v in args.layers.split(",")}, args.start)
+    boxes = plan(args.plan, parse_layers(args.layers), args.start)
     steps = []
     for b in boxes:
         tag = f"L{b['layer']}-{b['order']} {b['name']}"

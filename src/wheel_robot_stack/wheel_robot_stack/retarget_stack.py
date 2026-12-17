@@ -288,6 +288,8 @@ SIM_NAMES = {
     "拿料接触": "pick_contact", "拿料抬升": "pick_lift", "拿料提起": "pick_raise", "运输姿态": "carry",
     "放置提起": "place_arrive", "放置准备": "place_hover", "放置下降1": "place_down_5cm",
     "放置下降2": "place_down_10cm", "放置预备": "place", "放置回收": "place_retract", "复位姿态": "reset",
+    # plan_seven, layers above the third: lift raised with the arm tucked, then lowered folded
+    "放置升高": "place_raise", "复位升高": "reset_raise",
 }
 SUCTION = {"拿料接触": "on", "放置预备": "off"}  # switch the vacuum after reaching these
 
