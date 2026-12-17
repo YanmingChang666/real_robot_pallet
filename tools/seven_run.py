@@ -121,7 +121,7 @@ def main():
             event = json.loads(data)
         except ValueError:
             return None
-        if event.get("event") in ("arrived", "failed") and event.get("goal") == goal:
+        if event.get("event") in ("arrived", "failed", "cancelled", "rejected") and event.get("goal") == goal:
             return event
         return None
 

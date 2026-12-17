@@ -44,6 +44,8 @@ class Goal:
     y: float
     yaw: float = None  # None keeps the heading the chassis arrives with
     request: str = None  # the goal text as received, echoed in nav_status
+    id: str = None  # the sender's id for this goal, echoed in nav_status
+    listed: bool = False  # came from the ``goals`` parameter (counts toward "done")
 
 
 @dataclass
@@ -199,8 +201,10 @@ class TileMap:
         match = re.fullmatch(r"([A-Za-z])(\d+)", name.strip())
         if not match:
             raise ValueError(f"not a tile name: {name!r}")
-        col = COLUMNS.index(match.group(1).upper())
+        col = COLUMNS.find(match.group(1).upper())
         row = int(match.group(2)) - 1
+        if col < 0:
+            raise ValueError(f"tile {name} is outside the {self.count[0]} x {self.count[1]} floor")
         if not (0 <= col < self.count[0] and 0 <= row < self.count[1]):
             raise ValueError(f"tile {name} is outside the {self.count[0]} x {self.count[1]} floor")
         return (self.origin[0] + (col + 0.5) * self.tile, self.origin[1] + (row + 0.5) * self.tile)

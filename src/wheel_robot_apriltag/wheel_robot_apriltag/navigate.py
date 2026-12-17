@@ -7,6 +7,7 @@ stop faces the stand instead. Arms and suction are not commanded.
 
 import collections
 import math
+import signal
 import time
 
 import rclpy
@@ -14,6 +15,7 @@ from geometry_msgs.msg import PoseStamped, Twist, TwistStamped
 from nav_msgs.msg import Odometry, Path
 from rclpy.duration import Duration
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import JointState
 
 from wheel_robot_nav.kinematics import MODULES, steer_error, twist_to_wheels
@@ -601,12 +603,42 @@ def _relax(pose):
     return pose
 
 
+def init_keeping_context():
+    """``rclpy.init`` for a node that must still publish a stop when it is told to quit.
+
+    rclpy's own SIGINT/SIGTERM handlers shut the context down first, so the stop
+    command sent on the way out failed with "publisher's context is invalid" and
+    the chassis kept its last command. Here both signals raise KeyboardInterrupt
+    instead and the context stays valid until main() has stopped the wheels.
+    Installed explicitly: a background job started by a script inherits SIGINT
+    as ignored, and Python leaves an ignored SIGINT alone.
+    """
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    signal.signal(signal.SIGINT, _interrupt)
+    signal.signal(signal.SIGTERM, _interrupt)
+
+
+def _interrupt(_signum, _frame):
+    raise KeyboardInterrupt
+
+
+def stop_and_shutdown(node):
+    """Stop the wheels, then tear the node and the context down."""
+    try:
+        node._stop_wheels()
+    except KeyboardInterrupt:  # a second signal while stopping: still tear down
+        pass
+    node.destroy_node()
+    if rclpy.ok():
+        rclpy.shutdown()
+
+
 def main():
-    rclpy.init()
+    init_keeping_context()
     node = AprilTagNavigate()
     try:
         node.run()
+    except KeyboardInterrupt:
+        pass
     finally:
-        node._stop_wheels()
-        node.destroy_node()
-        rclpy.shutdown()
+        stop_and_shutdown(node)

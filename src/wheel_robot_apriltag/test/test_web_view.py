@@ -1,6 +1,7 @@
 """Marker -> world primitives of the web view (no ROS graph needed)."""
 
 import math
+import struct
 
 import numpy as np
 import pytest
@@ -10,10 +11,13 @@ from geometry_msgs.msg import Point  # noqa: E402
 from visualization_msgs.msg import Marker  # noqa: E402
 
 from wheel_robot_apriltag.tile_web_view import (  # noqa: E402
+    decimate_mesh,
+    load_stl,
     marker_primitives,
     quat_matrix,
     sigma_ellipse,
     urdf_tree,
+    urdf_visual_meshes,
 )
 
 
@@ -88,3 +92,71 @@ def test_urdf_tree(tmp_path):
                     '<joint name="j" type="fixed"><parent link="a"/><child link="b"/></joint></robot>')
     assert urdf_tree(str(urdf)) == [("a", "b")]
     assert urdf_tree("") == [] and urdf_tree(str(tmp_path / "missing.urdf")) == []
+
+
+def _binary_stl(path, triangles):
+    with open(path, "wb") as fh:
+        fh.write(b"\x00" * 80 + struct.pack("<I", len(triangles)))
+        for tri in triangles:
+            fh.write(struct.pack("<3f", 0.0, 0.0, 1.0))
+            for vertex in tri:
+                fh.write(struct.pack("<3f", *vertex))
+            fh.write(b"\x00\x00")
+
+
+def _grid_triangles(n):
+    """2 n^2 distinct triangles tiling the unit square in z = 0."""
+    tris = []
+    for i in range(n):
+        for j in range(n):
+            a, b = (i / n, j / n, 0.0), ((i + 1) / n, j / n, 0.0)
+            c, d = ((i + 1) / n, (j + 1) / n, 0.0), (i / n, (j + 1) / n, 0.0)
+            tris += [(a, b, c), (a, c, d)]
+    return tris
+
+
+def test_load_stl_binary_and_ascii(tmp_path):
+    binary = tmp_path / "m.stl"
+    _binary_stl(binary, [((0, 0, 0), (1, 0, 0), (1, 1, 0))])
+    verts, faces = load_stl(binary)
+    assert verts.shape == (3, 3) and faces.tolist() == [[0, 1, 2]]
+    assert np.allclose(verts[1], [1, 0, 0])
+    ascii_stl = tmp_path / "a.stl"
+    ascii_stl.write_text(
+        "solid x\nfacet normal 0 0 1\nouter loop\n"
+        "vertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\n"
+        "endloop\nendfacet\nendsolid x\n"
+    )
+    av, af = load_stl(ascii_stl)
+    assert av.shape == (3, 3) and af.tolist() == [[0, 1, 2]]
+    assert load_stl(tmp_path / "missing.stl") is None
+
+
+def test_decimate_mesh_cuts_triangles():
+    tris = _grid_triangles(12)  # 288 triangles
+    verts = np.asarray([v for t in tris for v in t], float)
+    faces = np.arange(len(verts)).reshape(-1, 3)
+    v, f = decimate_mesh(verts, faces, 40)
+    assert 0 < len(f) <= 40 and f.max() < len(v)
+    # A budget above the welded triangle count leaves the mesh intact (only duplicate vertices welded).
+    _v2, f2 = decimate_mesh(verts, faces, 10000)
+    assert len(f2) == len(tris)
+
+
+def test_urdf_visual_meshes(tmp_path):
+    _binary_stl(tmp_path / "box.stl", [((0, 0, 0), (1, 0, 0), (1, 1, 0))])
+    urdf = tmp_path / "r.urdf"
+    urdf.write_text(
+        '<robot name="r"><link name="base">'
+        '<visual><origin xyz="0 0 1" rpy="0 0 0"/>'
+        f'<geometry><mesh filename="file://{tmp_path}/box.stl"/></geometry>'
+        '<material name=""><color rgba="0.2 0.4 0.6 1"/></material>'
+        "</visual></link></robot>"
+    )
+    model = urdf_visual_meshes(str(urdf), max_tris=160)
+    assert set(model) == {"base"}
+    verts, faces, color = model["base"][0]
+    assert color == [0.2, 0.4, 0.6, 1.0]
+    assert np.allclose(np.asarray(verts)[:, 2].min(), 1.0)  # visual origin z = 1 baked into the vertices
+    assert isinstance(faces, list) and faces and len(faces[0]) == 3
+    assert urdf_visual_meshes("") == {} and urdf_visual_meshes(str(tmp_path / "no.urdf")) == {}

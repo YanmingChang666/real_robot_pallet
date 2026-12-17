@@ -4,6 +4,7 @@
 #   tools/real_run.sh              # steps below, then drive to pickup
 #   tools/real_run.sh goto A1      # stack already up: publish one goal
 #   tools/real_run.sh A1           # same as goto
+#   tools/real_run.sh cancel [X]   # cancel goal X (id, text or name); no X: all goals
 #   tools/real_run.sh stop         # stop the domain-0 nodes this script starts
 #   tools/real_run.sh url          # print the web view address(es)
 #
@@ -44,6 +45,7 @@ usage() {
   tools/real_run.sh              按顺序启动，并开到 pickup
   tools/real_run.sh goto <点位>  栈已在跑时只发目标，例如 A1、C2、C2@90
   tools/real_run.sh <点位>       同上
+  tools/real_run.sh cancel [目标] 取消导航：目标是 id、点位文本或名字；不写则取消当前和排队的全部
   tools/real_run.sh stop         停掉定位、导航、网页视图、关节桥、头顶 D435（不停域 21 的 W1）
   tools/real_run.sh url          打印网页视图地址
 
@@ -320,7 +322,7 @@ for line in sys.stdin:
         continue
     print(json.dumps(data, ensure_ascii=False), flush=True)
     event = data.get("event")
-    if event not in ("arrived", "failed"):
+    if event not in ("arrived", "failed", "cancelled", "rejected"):
         continue
     # The navigator echoes the text it was sent as "request"; its "goal" is
     # normalised (C2@090 -> C2@90, 1,2@90 -> 1,2). Builds without "request"
@@ -580,9 +582,13 @@ send_goal() {
     echo "已到达 $goal。下一个点: tools/real_run.sh goto <点位>"
     return 0
   fi
-  if [ -f "$LOG_DIR/nav_result" ] && [ "$(cat "$LOG_DIR/nav_result")" = "failed" ]; then
-    die "目标 $goal 失败。导航还在，看 $LOG_DIR/navigate.log 后可以再发一次"
-  fi
+  local result=""
+  [ -f "$LOG_DIR/nav_result" ] && result="$(cat "$LOG_DIR/nav_result")"
+  case "$result" in
+    failed) die "目标 $goal 失败。导航还在，看 $LOG_DIR/navigate.log 后可以再发一次" ;;
+    cancelled) die "目标 $goal 被取消。导航还在。" ;;
+    rejected) die "导航没有接受目标 $goal（点位写错？）。看 $LOG_DIR/navigate.log" ;;
+  esac
   die "等了 ${NAV_TIMEOUT} 秒还没有 $goal 的 arrived/failed（watch=$status）。导航还在。"
 }
 
@@ -713,6 +719,9 @@ bringup() {
   if pgrep -af 'cmd_vel_motor|teleop_twist_keyboard' >/dev/null 2>&1; then
     die "cmd_vel_motor 或键盘遥控还在，拒绝导航"
   fi
+  # NAV_PARAMS: extra navigator parameters, e.g.
+  #   NAV_PARAMS="manual_max_linear:=0.25 dwell:=4.0" tools/real_run.sh
+  # (cruise speed follows manual_max_linear; it is read once at start).
   local nav_args=(
     ros2 run wheel_robot_apriltag apriltag_tile_navigate --ros-args
     -p "map_path:=$RESOLVED_MAP"
@@ -742,6 +751,16 @@ main() {
   case "$cmd" in
     -h|--help|help) usage ;;
     url) web_urls ;;
+    cancel)
+      [ "$#" -le 2 ] || die "用法: tools/real_run.sh cancel [目标]"
+      local target="${2:-all}"
+      python3 -c 'import re,sys; sys.exit(0 if re.fullmatch(r"[A-Za-z0-9_@.,+\-* ]+", sys.argv[1]) else 1)' "$target" \
+        || die "取消目标只能包含字母、数字、_ @ . , + - * 和空格: $target"
+      mkdir -p "$LOG_DIR"
+      unset ROS_DOMAIN_ID
+      say "取消导航目标: $target"
+      run_domain0 ros2 topic pub --once /apriltag/nav_cancel std_msgs/msg/String "{data: '$target'}"
+      ;;
     stop)
       say "停止域 0 的定位、导航、网页视图、关节桥、头顶 D435"
       stop_nodes

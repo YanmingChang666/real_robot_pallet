@@ -3,8 +3,14 @@
 Goals
 * parameter ``goals``: ``;``-separated, run in order at start, e.g.
   ``"park_west_1;C5@90;pickup"``.
-* topic ``apriltag/goto_name`` (``std_msgs/String``): same text, one goal.
+* topic ``apriltag/goto_name`` (``std_msgs/String``): same text, one goal, or
+  JSON ``{"goal": "pickup", "id": "job-17"}`` to tag the goal with an id.
 * topic ``apriltag/goto`` (``geometry_msgs/PoseStamped`` in ``world``).
+
+Goals run one at a time in arrival order. ``apriltag/nav_cancel``
+(``std_msgs/String``) cancels by id, goal text or name; empty, ``all`` or ``*``
+cancels the running goal and the queue. The full scheduling interface is in
+docs/navigation_interface.md.
 
 A goal is a tile (``C2``: tile centre, heading kept; ``C2@90``: and heading
 90 deg), a stacker stop (``pickup``, ``park_west_1`` ... see the map's
@@ -23,9 +29,11 @@ re-steer); see ``smooth_drive``. The checkpoint then waits at the goal before
 the fine positioning instead of stopping before the last leg. Only that fine
 positioning and yaw at the goal run on the raw ``/apriltag/odom``.
 
-Publishes ``apriltag/path``, ``apriltag/goal``, ``apriltag/arrived`` and a JSON
-``apriltag/nav_status`` line per goal (and ``{"event": "done"}`` at the end
-of the ``goals`` list).
+Publishes ``apriltag/path``, ``apriltag/goal``, ``apriltag/arrived`` and JSON
+``apriltag/nav_status`` lines: ``accepted``, ``started``, then one of
+``arrived``/``failed``/``cancelled`` per goal (``planned`` in a dry run;
+``rejected`` for a message that never queued a goal), and
+``{"event": "done"}`` at the end of the ``goals`` list.
 
 Paper on the floor (``avoid_sheets``, default on): routes keep the wheels off
 the tag sheets where possible (see tile_map). ``apriltag/wheel_tracks`` draws
@@ -37,7 +45,6 @@ and reported per goal.
 chassis had arrived at the previous one; the wheels never move.
 """
 
-import collections
 import json
 import math
 import time
@@ -50,7 +57,8 @@ from rclpy.parameter import Parameter
 from std_msgs.msg import String
 
 from wheel_robot_apriltag.motion import wrap
-from wheel_robot_apriltag.navigate import AprilTagNavigate
+from wheel_robot_apriltag.nav_queue import GoalCancelled, GoalQueue, parse_request
+from wheel_robot_apriltag.navigate import AprilTagNavigate, init_keeping_context, stop_and_shutdown
 from wheel_robot_apriltag.smooth_drive import CmdSmoother, TravelConfig, travel_twist
 from wheel_robot_apriltag.tile_map import Goal, NoRoute, TileMap, footprint_gap
 
@@ -115,7 +123,8 @@ class TileNavigate(AprilTagNavigate):
         self.trail.header.frame_id = "world"
         self.paper = {}  # sheet id -> wheel metres on it, while driving the current goal
         self.last_monitor = None
-        self.queue = collections.deque()
+        self.queue = GoalQueue()
+        self.listed_left = 0  # goals from the ``goals`` parameter not finished yet
         self.last_fix = None  # monotonic time of the last accepted tag fix
         self.sigma = None  # (xy m, yaw rad) one-sigma from /apriltag/odom
         self.last_frame = None  # monotonic time of the last processed camera frame
@@ -154,6 +163,7 @@ class TileNavigate(AprilTagNavigate):
         self.create_subscription(String, "apriltag/status", self._on_status, 20)
         self.create_subscription(String, "apriltag/goto_name", self._on_goal_name, 10)
         self.create_subscription(PoseStamped, "apriltag/goto", self._on_goal_pose, 10)
+        self.create_subscription(String, "apriltag/nav_cancel", self._on_cancel, 10)
 
     # -- inputs --------------------------------------------------------------
 
@@ -194,21 +204,64 @@ class TileNavigate(AprilTagNavigate):
             self.trail_pub.publish(self.trail)
 
     def _on_goal_name(self, msg):
+        text, goal_id = msg.data, None
         try:
-            goal = self.map.parse_goal(msg.data)
+            text, goal_id = parse_request(msg.data)
+            goal = self.map.parse_goal(text)
         except ValueError as error:
             self.get_logger().error(str(error))
             # Answer the sender too, so a typo is not mistaken for a goal still queued.
-            self._report({"event": "failed", "goal": msg.data.strip(), "request": msg.data, "reason": str(error)})
+            self._report({"event": "rejected", "goal": text.strip(), "request": text, "id": goal_id, "reason": str(error)})
             return
-        goal.request = msg.data
-        self.queue.append(goal)
+        if goal_id is not None and goal_id in self.queue.active_ids():
+            # The goal with this id is still on its way: this message is the
+            # duplicate, so its answer must not read as that goal's result.
+            self.get_logger().warn(f"id {goal_id!r} is already queued or running; ignoring the repeat")
+            self._report({"event": "rejected", "goal": goal.name, "request": text, "id": goal_id, "duplicate": True,
+                          "reason": f"id {goal_id!r} is already queued or running"})
+            return
+        goal.request = text
+        goal.id = goal_id
+        self._accept(goal)
 
     def _on_goal_pose(self, msg):
         q = msg.pose.orientation
         yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         p = msg.pose.position
-        self.queue.append(Goal(f"pose ({p.x:.2f}, {p.y:.2f})", p.x, p.y, yaw))
+        self._accept(Goal(f"pose ({p.x:.2f}, {p.y:.2f})", p.x, p.y, yaw))
+
+    def _accept(self, goal):
+        ahead = self.queue.ahead()
+        self.queue.push(goal)
+        self._goal_event("accepted", goal, ahead=ahead)
+
+    def _on_cancel(self, msg):
+        target = msg.data.strip()
+        removed, running = self.queue.cancel(target)
+        for goal in removed:
+            self.get_logger().warn(f"Goal {goal.name} cancelled before it started")
+            self._goal_event("cancelled", goal, was="queued")
+            if goal.listed:
+                self._listed_finished()
+        if running is not None:
+            self.get_logger().warn(f"Cancelling goal {running.name}: stopping the wheels")
+        if not removed and running is None:
+            self._report({"event": "cancel_unmatched", "target": target})
+
+    def _check_cancel(self):
+        if self.queue.cancel_current:
+            raise GoalCancelled()
+
+    def sleep(self, seconds):
+        # Every wait in the drive loop passes through here, so a cancel of the
+        # running goal takes effect within one control tick.
+        super().sleep(seconds)
+        self._check_cancel()
+
+    def _listed_finished(self):
+        self.listed_left -= 1
+        if self.listed_left == 0:
+            self._report({"event": "done"})
 
     # -- main ----------------------------------------------------------------
 
@@ -216,11 +269,14 @@ class TileNavigate(AprilTagNavigate):
         for text in str(self.get_parameter("goals").value).split(";"):
             if text.strip():
                 try:
-                    self.queue.append(self.map.parse_goal(text))
+                    goal = self.map.parse_goal(text)
                 except ValueError as error:
                     self.get_logger().error(str(error))
                     return
+                goal.request, goal.listed = text.strip(), True
+                self.queue.push(goal)
         listed = len(self.queue)
+        self.listed_left = listed
         dry_start = str(self.get_parameter("dry_start").value).strip()
         if not bool(self.get_parameter("execute").value) and dry_start:
             start = self.map.parse_goal(dry_start)
@@ -239,14 +295,23 @@ class TileNavigate(AprilTagNavigate):
             f"Localized at ({x:.3f}, {y:.3f}) yaw {math.degrees(yaw):.1f} deg, tile {self.map.tile_name(x, y)}. "
             f"{listed} goal(s) queued."
         )
-        done_listed = 0
         while rclpy.ok():
             if self.queue:
-                goal = self.queue.popleft()
-                self.go_to(goal, start=getattr(self, "dry_pose", None))
-                done_listed += 1
-                if done_listed == listed:
-                    self._report({"event": "done"})
+                goal = self.queue.pop()
+                self._goal_event("started", goal)
+                try:
+                    self.go_to(goal, start=getattr(self, "dry_pose", None))
+                except GoalCancelled:
+                    # Clear the flag first: stopping the wheels sleeps, and must not raise again.
+                    self.queue.finish()
+                    self._stop_wheels()
+                    self.get_logger().warn(f"Goal {goal.name} cancelled; wheels stopped")
+                    estimate = list(self.pose) if self.pose is not None else None
+                    self._goal_event("cancelled", goal, was="running", estimate=estimate)
+                finally:
+                    self.queue.finish()
+                if goal.listed:
+                    self._listed_finished()
                 continue
             if not bool(self.get_parameter("serve").value):
                 break
@@ -264,7 +329,7 @@ class TileNavigate(AprilTagNavigate):
             plan = self.map.plan(start, goal, margin=float(self.get_parameter("margin").value))
         except NoRoute as error:
             self.get_logger().error(str(error))
-            self._report({"event": "failed", "goal": goal.name, "request": goal.request, "reason": str(error)})
+            self._goal_event("failed", goal, reason=str(error))
             return False
         self._publish_plan(start, plan)
         self._publish_tracks(start, plan)
@@ -280,9 +345,9 @@ class TileNavigate(AprilTagNavigate):
         )
         if dry:
             end = (plan.segments[-1][1][-1][0], plan.segments[-1][1][-1][1], plan.goal_yaw)
-            self._report({"event": "planned", "goal": goal.name, "request": goal.request, "goal_pose": list(end), "paper_m_planned": round(on_paper, 3),
-                          "sheets": exposure["sheets"]})
+            self._goal_event("planned", goal, goal_pose=list(end), paper_m_planned=round(on_paper, 3), sheets=exposure["sheets"])
             self.dry_pose = end
+            self.queue.finish()  # a cancel during the dwell no longer applies to this goal
             self.sleep(float(self.get_parameter("dwell").value))
             return True
         self.paper = {}
@@ -319,7 +384,7 @@ class TileNavigate(AprilTagNavigate):
             ok = self._leg(gx, gy, plan.goal_yaw, turning=True, final=True)
         self._stop_wheels()
         if not ok:
-            self._report({"event": "failed", "goal": goal.name, "request": goal.request, "reason": "drive loop gave up"})
+            self._goal_event("failed", goal, reason="drive loop gave up")
             return False
         x, y, yaw = self.pose
         self.arrived_pub.publish(self._stamp(self.pose))
@@ -334,18 +399,16 @@ class TileNavigate(AprilTagNavigate):
                 f"Wheels rolled about {driven:.2f} m on paper getting here (by the estimate): "
                 + ", ".join(f"sheet {k} {v:.2f} m" for k, v in sorted(self.paper.items()))
             )
-        self._report(
-            {
-                "event": "arrived",
-                "goal": goal.name,
-                "request": goal.request,
-                "goal_pose": [goal.x, goal.y, plan.goal_yaw],
-                "estimate": [x, y, yaw],
-                "paper_m_planned": round(on_paper, 3),
-                "paper_m_estimated": round(driven, 3),
-                "sheets": sorted(self.paper),
-            }
+        self._goal_event(
+            "arrived",
+            goal,
+            goal_pose=[goal.x, goal.y, plan.goal_yaw],
+            estimate=[x, y, yaw],
+            paper_m_planned=round(on_paper, 3),
+            paper_m_estimated=round(driven, 3),
+            sheets=sorted(self.paper),
         )
+        self.queue.finish()  # a cancel during the dwell no longer applies to this goal
         self.sleep(float(self.get_parameter("dwell").value))
         return True
 
@@ -441,6 +504,7 @@ class TileNavigate(AprilTagNavigate):
         blind_s = float(self.get_parameter("checkpoint_blind_s").value)
         while rclpy.ok() and time.monotonic() < deadline:
             rclpy.spin_once(self, timeout_sec=0.05)
+            self._check_cancel()
             now = time.monotonic()
             if self.last_fix is not None and self.last_fix >= stopped:
                 self.get_logger().info(f"Checkpoint: fresh tag fix after {now - stopped:.1f} s")
@@ -502,6 +566,10 @@ class TileNavigate(AprilTagNavigate):
     def _report(self, data):
         self.status_pub.publish(String(data=json.dumps(data)))
 
+    def _goal_event(self, event, goal, **extra):
+        """One nav_status line about ``goal``: event, goal, request, id, then ``extra``."""
+        self._report({"event": event, "goal": goal.name, "request": goal.request, "id": goal.id, **extra})
+
     def _publish_plan(self, start, plan):
         path = Path()
         path.header.frame_id = "world"
@@ -560,17 +628,15 @@ def _turn(pose, yaw):
 
 
 def main():
-    rclpy.init()
+    init_keeping_context()
     node = TileNavigate()
     try:
         node.run()
     except KeyboardInterrupt:
         pass
     finally:
-        node._stop_wheels()
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        node.queue.finish()  # a pending cancel must not interrupt the final stop
+        stop_and_shutdown(node)
 
 
 if __name__ == "__main__":

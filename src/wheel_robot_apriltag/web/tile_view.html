@@ -202,6 +202,15 @@ function collect(items, out) {
         let depth = 0; for (const q of f.s) depth += q[2];
         out.push({ depth: depth / f.s.length, kind: "face", pts: f.s, c: it.c, shade: f.side ? 0.75 : 1, edge: n <= 4 });
       }
+    } else if (it.t === "mesh") {
+      // Triangle soup (a URDF visual mesh), placed in world coordinates by the server.
+      const P = it.v.map(project);
+      for (const f of it.f) {
+        const wa = it.v[f[0]], wb = it.v[f[1]], wc = it.v[f[2]];
+        if (!facing([wa, wb, wc])) continue;   // the body is solid: skip back faces
+        const pa = P[f[0]], pb = P[f[1]], pc = P[f[2]];
+        out.push({ depth: (pa[2] + pb[2] + pc[2]) / 3, kind: "face", pts: [pa, pb, pc], c: it.c, shade: meshShade(wa, wb, wc), edge: false });
+      }
     } else if (it.t === "arrow") {
       const a = project(it.a), b = project(it.b);
       out.push({ depth: (a[2] + b[2]) / 2 + 2e-4, kind: "arrow", a, b, w: it.w, h: it.h, c: it.c });
@@ -217,6 +226,17 @@ function facing(w) {
   const e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], e2 = [c[0] - b[0], c[1] - b[1], c[2] - b[2]];
   const n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
   return n[0] * B.d[0] + n[1] * B.d[1] + n[2] * B.d[2] > -1e-9;
+}
+
+// Flat Lambert shade for a world-space triangle, from a fixed overhead-ish light.
+const MODEL_LIGHT = (() => { const v = [0.4, 0.25, 1.0], L = Math.hypot(v[0], v[1], v[2]); return [v[0] / L, v[1] / L, v[2] / L]; })();
+function meshShade(a, b, c) {
+  const nx = (b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]);
+  const ny = (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]);
+  const nz = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  const L = Math.hypot(nx, ny, nz) || 1;
+  const d = Math.abs((nx * MODEL_LIGHT[0] + ny * MODEL_LIGHT[1] + nz * MODEL_LIGHT[2]) / L);
+  return 0.55 + 0.45 * d;
 }
 
 function draw() {
@@ -488,12 +508,12 @@ function renderStatus() {
   const ev = s.nav_events || [];
   const last = [...ev].reverse().find(e => e.event && e.event !== "text");
   if (last) {
-    const cls = last.event === "arrived" ? "ok" : last.event === "failed" ? "bad" : "";
+    const cls = last.event === "arrived" ? "ok" : /^(failed|cancelled|rejected)$/.test(last.event) ? "bad" : "";
     $("hNav").textContent = `${last.event}${last.goal ? " " + last.goal : ""}`; $("hNav").className = cls;
   }
   $("events").innerHTML = ev.length ? [...ev].reverse().map(e => {
     const t = new Date((e._wall || 0) * 1000).toLocaleTimeString();
-    const cls = e.event === "arrived" ? "ok" : e.event === "failed" ? "bad" : "";
+    const cls = e.event === "arrived" ? "ok" : /^(failed|cancelled|rejected)$/.test(e.event) ? "bad" : "";
     const extra = e.reason ? ` — ${esc(e.reason)}` : e.paper_m_estimated ? ` — paper ${e.paper_m_estimated} m` : "";
     return `<div><span class="muted">${t}</span> <b class="${cls}">${esc(e.event || "")}</b> ${esc(e.goal || e.text || "")}${extra}</div>`;
   }).join("") : '<span class="muted">no events yet</span>';

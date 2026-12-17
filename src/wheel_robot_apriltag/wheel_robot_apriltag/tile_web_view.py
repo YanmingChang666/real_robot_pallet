@@ -179,6 +179,148 @@ def urdf_tree(urdf_path):
     return [(p, c) for p, c in pairs if p and c]
 
 
+def rpy_matrix(roll, pitch, yaw):
+    """3x3 rotation of fixed-axis roll/pitch/yaw (URDF origin rpy)."""
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return np.array(
+        [
+            [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+            [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+            [-sp, cp * sr, cp * cr],
+        ]
+    )
+
+
+def resolve_mesh_path(filename, urdf_path):
+    """A URDF mesh ``filename`` (``package://``, ``file://``, absolute or relative) as an existing Path, or None."""
+    if not filename:
+        return None
+    if filename.startswith("package://"):
+        pkg, _, tail = filename[len("package://"):].partition("/")
+        try:
+            from ament_index_python.packages import get_package_share_directory
+
+            path = Path(get_package_share_directory(pkg)) / tail
+        except Exception:  # package not found / not a ROS environment
+            return None
+        return path if path.exists() else None
+    if filename.startswith("file://"):
+        filename = filename[len("file://"):]
+    path = Path(filename)
+    if not path.is_absolute() and urdf_path:
+        path = Path(urdf_path).resolve().parent / filename
+    return path if path.exists() else None
+
+
+def load_stl(path):
+    """``(verts (N,3) float, faces (M,3) int)`` of a binary or ASCII STL file, or None if unreadable."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    if len(data) >= 84:
+        n = int(np.frombuffer(data, "<u4", 1, 80)[0])
+        if n > 0 and len(data) == 84 + 50 * n:  # binary: 80-byte header, u32 count, 50 bytes/triangle
+            dt = np.dtype([("nrm", "<f4", (3,)), ("v", "<f4", (3, 3)), ("attr", "<u2")])
+            verts = np.frombuffer(data, dt, n, 84)["v"].reshape(-1, 3).astype(np.float64)
+            return verts, np.arange(3 * n, dtype=np.int64).reshape(n, 3)
+    try:  # ASCII fallback
+        pts = [
+            tuple(float(v) for v in line.split()[1:4])
+            for line in data.decode("ascii", "ignore").splitlines()
+            if line.strip().startswith("vertex") and len(line.split()) >= 4
+        ]
+    except ValueError:
+        return None
+    if len(pts) < 3:
+        return None
+    m = (len(pts) // 3) * 3
+    return np.asarray(pts[:m], float), np.arange(m, dtype=np.int64).reshape(-1, 3)
+
+
+def _cluster(verts, faces, lo, size, g):
+    """Merge vertices that fall in the same cell of a ``g``-per-axis grid; drop degenerate faces."""
+    idx = np.clip(((verts - lo) / (size / g)).astype(np.int64), 0, g - 1)
+    key = (idx[:, 0] * g + idx[:, 1]) * g + idx[:, 2]
+    uniq, inv = np.unique(key, return_inverse=True)
+    rep = np.zeros((len(uniq), 3))
+    np.add.at(rep, inv, verts)
+    rep /= np.bincount(inv, minlength=len(uniq))[:, None]
+    nf = inv[faces]
+    good = (nf[:, 0] != nf[:, 1]) & (nf[:, 1] != nf[:, 2]) & (nf[:, 0] != nf[:, 2])
+    return rep, nf[good]
+
+
+def decimate_mesh(verts, faces, max_tris):
+    """Reduce ``(verts, faces)`` to about ``max_tris`` triangles by vertex clustering (the finest grid within budget)."""
+    uniq, inv = np.unique(np.round(verts, 6), axis=0, return_inverse=True)  # weld exact duplicates (STL repeats every vertex)
+    nf = inv[faces]
+    faces = nf[(nf[:, 0] != nf[:, 1]) & (nf[:, 1] != nf[:, 2]) & (nf[:, 0] != nf[:, 2])]
+    verts = uniq
+    if max_tris <= 0 or len(faces) <= max_tris:
+        return verts, faces
+    lo = verts.min(0)
+    size = np.maximum(verts.max(0) - lo, 1e-6)
+    chosen = None
+    for g in (2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 26, 32, 40, 50):
+        rep, nf = _cluster(verts, faces, lo, size, g)
+        if len(nf) <= max_tris or chosen is None:
+            chosen = (rep, nf)
+        if len(nf) >= max_tris:
+            break
+    return chosen
+
+
+def urdf_visual_meshes(urdf_path, max_tris=160, default_color=(0.8, 0.8, 0.85, 1.0)):
+    """``{link_name: [(verts (N,3), faces (list of [i,j,k]), rgba)]}`` from a URDF's ``<visual>`` meshes.
+
+    Vertices are in link coordinates (the visual origin baked in) and decimated to about
+    ``max_tris`` triangles each. Empty when the URDF has no mesh visuals that can be loaded
+    (no file, an unresolvable ``package://``, or no ROS environment to resolve it)."""
+    if not urdf_path:
+        return {}
+    try:
+        root = ET.parse(urdf_path).getroot()
+    except (OSError, ET.ParseError):
+        return {}
+    out = {}
+    for link in root.findall("link"):
+        name = link.attrib.get("name")
+        geoms = []
+        for visual in link.findall("visual"):
+            mesh = visual.find("geometry/mesh")
+            if mesh is None:
+                continue
+            path = resolve_mesh_path(mesh.attrib.get("filename", ""), urdf_path)
+            loaded = load_stl(path) if path is not None else None
+            if loaded is None:
+                continue
+            verts, faces = loaded
+            scale = mesh.attrib.get("scale")
+            if scale:
+                values = [float(v) for v in scale.split()]
+                if len(values) == 3:
+                    verts = verts * np.asarray(values)
+            origin = visual.find("origin")
+            if origin is not None:
+                xyz = [float(v) for v in origin.attrib.get("xyz", "0 0 0").split()]
+                rpy = [float(v) for v in origin.attrib.get("rpy", "0 0 0").split()]
+                verts = verts @ rpy_matrix(*rpy).T + np.asarray(xyz)
+            verts, faces = decimate_mesh(verts, faces, max_tris)
+            color = default_color
+            rgba = visual.find("material/color")
+            if rgba is not None and rgba.attrib.get("rgba"):
+                values = [float(v) for v in rgba.attrib["rgba"].split()]
+                if len(values) == 4:
+                    color = tuple(values)
+            geoms.append((verts, faces.tolist(), list(color)))
+        if name and geoms:
+            out[name] = geoms
+    return out
+
+
 def yaw_of(T):
     return math.atan2(T[1, 0], T[0, 0])
 
@@ -192,7 +334,7 @@ LAYERS = [
     ("tags", "Printed tags", "markers", "/apriltag/tags"),
     ("seen", "Seen tags (green used, orange refused, blue pallet)", "markers", "/apriltag/seen"),
     ("robot", "Chassis footprint + camera views", "markers", "/apriltag/robot"),
-    ("model", "Robot model (link skeleton)", "model", None),
+    ("model", "Robot model", "model", None),
     ("tracks", "Wheel tracks (planned; red = on paper)", "markers", "/apriltag/wheel_tracks"),
     ("trail", "Driven trail", "path", "/apriltag/trail"),
     ("path", "Planned route", "path", "/apriltag/path"),
@@ -285,6 +427,9 @@ class TileWebView(Node):
         p("base_frame", "base_link")
         p("map_path", "")
         p("urdf_path", "")
+        # Robot model: shaded solid from the URDF's visual meshes, or just the link skeleton.
+        p("model_meshes", True)
+        p("model_max_tris", 160)  # per link, after vertex-cluster decimation
         p("d435_image", "/camera/camera/color/image_raw")
         p("front_image", "/driver/camera/camera_front/image/Data")
         p("image_width", 640)
@@ -312,7 +457,19 @@ class TileWebView(Node):
             except Exception as error:  # the view still works without tile names
                 self.get_logger().warn(f"map {map_path} not loaded ({error}): no tile names")
 
-        self.tree = urdf_tree(str(self.get_parameter("urdf_path").value).strip())
+        urdf_path = str(self.get_parameter("urdf_path").value).strip()
+        self.tree = urdf_tree(urdf_path)
+        # Visual meshes (preferred): a shaded solid. Falls back to the skeleton when none load.
+        self.model_meshes = {}
+        if bool(self.get_parameter("model_meshes").value):
+            try:
+                self.model_meshes = urdf_visual_meshes(urdf_path, int(self.get_parameter("model_max_tris").value))
+            except Exception as error:  # a malformed mesh should not stop the view
+                self.get_logger().warn(f"robot model meshes not loaded ({error}): link skeleton only")
+        if self.model_meshes:
+            tris = sum(len(f) for geoms in self.model_meshes.values() for _v, f, _c in geoms)
+            self.get_logger().info(f"robot model: {len(self.model_meshes)} links, {tris} triangles")
+        self._model_on = bool(self.tree or self.model_meshes)
 
         # Raw ROS inputs, written by callbacks (executor thread), read by the tick.
         self.markers = {key: {} for key, _l, kind, _t in LAYERS if kind == "markers"}
@@ -470,13 +627,23 @@ class TileWebView(Node):
                     if ellipse:
                         items.append(ellipse)
         elif kind == "model":
-            pts = []
-            for parent, child in self.tree:
-                a, b = self._world_T(parent, cache), self._world_T(child, cache)
-                if a is not None and b is not None:
-                    pts += [_p(a, (0, 0, 0)), _p(b, (0, 0, 0))]
-            if pts:
-                items.append({"t": "line", "p": pts, "seg": True, "w": 0.02, "c": [0.85, 0.85, 0.9, 1.0]})
+            if self.model_meshes:
+                for link, geoms in self.model_meshes.items():
+                    T = self._world_T(link, cache)
+                    if T is None:
+                        continue
+                    R, t = T[:3, :3], T[:3, 3]
+                    for verts, faces, color in geoms:
+                        world = np.round(verts @ R.T + t, 3)
+                        items.append({"t": "mesh", "v": world.tolist(), "f": faces, "c": color})
+            else:
+                pts = []
+                for parent, child in self.tree:
+                    a, b = self._world_T(parent, cache), self._world_T(child, cache)
+                    if a is not None and b is not None:
+                        pts += [_p(a, (0, 0, 0)), _p(b, (0, 0, 0))]
+                if pts:
+                    items.append({"t": "line", "p": pts, "seg": True, "w": 0.02, "c": [0.85, 0.85, 0.9, 1.0]})
         return items
 
     def _tick(self):
@@ -484,7 +651,7 @@ class TileWebView(Node):
         now = time.monotonic()
         changed = {}
         for key, _label, kind, _topic in LAYERS:
-            if kind == "model" and not self.tree:
+            if kind == "model" and not self._model_on:
                 continue
             text = json.dumps(self._layer_items(key, kind, cache), separators=(",", ":"))
             if text == self.layer_json.get(key):
@@ -635,7 +802,7 @@ class TileWebView(Node):
         handler.send_header("Connection", "keep-alive")
         handler.end_headers()
         meta = {
-            "layers": [{"key": k, "label": label} for k, label, kind, _t in LAYERS if kind != "model" or self.tree],
+            "layers": [{"key": k, "label": label} for k, label, kind, _t in LAYERS if kind != "model" or self._model_on],
             "cameras": [{"key": c.key, "label": c.label, "topic": c.topic} for c in self.cameras.values()],
             "image_fps": float(self.get_parameter("image_fps").value),
         }
