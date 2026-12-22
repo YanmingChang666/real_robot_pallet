@@ -87,24 +87,41 @@ Tile letters are case-insensitive. The navigator normalizes the name it reports 
 
 ### Named stops
 
-These are the same on the v1 and v2 maps:
+v1 and v2 maps list the same stops. The numbers are `cell.stops` in
+`maps/wheel_robot_floor_tags_1x1*.json` (metres; yaw converted from radians):
 
 | Stop | x (m) | y (m) | yaw (°) |
 |---|---:|---:|---:|
-| `pickup` | 0.054 | -1.600 | 0 |
-| `park_west_1` | -1.075 | 0.370 | 0 |
-| `park_west_9` | -1.075 | 0.000 | 0 |
-| `park_west_5` | -1.075 | -0.370 | 0 |
-| `park_east_4` | 1.093 | 0.370 | 180 |
-| `park_east_10` | 1.093 | 0.000 | 180 |
-| `park_east_8` | 1.093 | -0.370 | 180 |
-| `park_far_2` | -0.160 | 1.032 | -90 |
-| `park_far_3` | 0.160 | 1.032 | -90 |
-| `park_near_6` | -0.160 | -1.032 | 90 |
-| `park_near_11` | 0.000 | -1.032 | 90 |
-| `park_near_7` | 0.160 | -1.032 | 90 |
+| `pickup` | 0.054 | -1.6 | 0 |
+| `park_west_1` | -1.075 | 0.37 | 0 |
+| `park_west_9` | -1.075 | 0.0 | 0 |
+| `park_west_5` | -1.075 | -0.37 | 0 |
+| `park_east_4` | 1.0925 | 0.37 | 180 |
+| `park_east_10` | 1.0925 | 0.0 | 180 |
+| `park_east_8` | 1.0925 | -0.37 | 180 |
+| `park_far_2` | -0.16 | 1.0325 | -90 |
+| `park_far_3` | 0.16 | 1.0325 | -90 |
+| `park_near_6` | -0.16 | -1.0325 | 90 |
+| `park_near_11` | 0.0 | -1.0325 | 90 |
+| `park_near_7` | 0.16 | -1.0325 | 90 |
 
-The map file (`cell.stops` in `maps/wheel_robot_floor_tags_1x1*.json`) is the source of truth.
+The v3 stack uses five of these for placing, the same parks on every layer.
+[`seven_v3_layer1_place_poses.yaml`](../src/wheel_robot_stack/config/seven_v3_layer1_place_poses.yaml)
+is layer 1. Send the `park` name. The slot name is not a navigator goal.
+
+| Slot | Slot name | Send | x (m) | y (m) | yaw (°) |
+|---:|---|---|---:|---:|---:|
+| 1 | `strip_far` | `park_west_1` | -1.075 | 0.37 | 0 |
+| 2 | `strip_mid` | `park_west_9` | -1.075 | 0.0 | 0 |
+| 3 | `strip_near` | `park_west_5` | -1.075 | -0.37 | 0 |
+| 4 | `block_far_in` | `park_far_2` | -0.16 | 1.0325 | -90 |
+| 5 | `block_far_out` | `park_far_3` | 0.16 | 1.0325 | -90 |
+
+Picking is still `pickup`. That file does not list it. East and near parks stay
+on the map; this plan does not drive to them. The `dock` in the YAML is the
+pose the arm poses were taught at, and it matches the map stop.
+
+The map file is the source of truth for what the navigator will drive to.
 To list the stops of the active map:
 
 ```bash
@@ -275,8 +292,14 @@ They are monitoring data and do not change the result.
 6. On timeout, publish your id on `/apriltag/nav_cancel` and wait briefly for `cancelled`.
 7. Hand off to the arm only on `arrived`. `retarget_stack` already listens for `arrived` on its own.
 
-`tools/seven_run.py` is a complete example of steps 1–7. It drives the carton stacking plan,
-coordinating each arrival with `retarget_stack` and the arm.
+`tools/seven_run.py` is a complete example of steps 1–7. For the v3 layout:
+
+```bash
+tools/seven_run.sh --plan src/wheel_robot_stack/config/seven_v3_place_poses.yaml --layers 1-9
+```
+
+Each carton is `pickup`, then that slot's `park` from `seven_v3_layer<N>_place_poses.yaml`.
+Layer 1's five parks are the table in §3. It coordinates each arrival with `retarget_stack` and the arm.
 
 ## 10. Source files
 
@@ -287,3 +310,4 @@ coordinating each arrival with `retarget_stack` and the arm.
 | `src/wheel_robot_apriltag/wheel_robot_apriltag/tile_map.py` | Goal parsing, stops, tiles, route planning. |
 | `tools/nav_client.py` | Client library and CLI. |
 | `tools/real_run.sh` | Bringup, `goto`, `cancel`, `stop`, `url`. |
+| `src/wheel_robot_stack/config/seven_v3_layer1_place_poses.yaml` | v3 layer 1: slot name, the `park` to send, and the dock the arm poses were taught at. |

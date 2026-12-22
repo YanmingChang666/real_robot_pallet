@@ -87,7 +87,8 @@ POSES = (
     ("拿料接触", 0.135, -22.9, 0.0, (-13.3, -92.8, 36.6, -46.0, 7.7, -36.1, -48.7)),
     ("拿料抬升", 0.135, -22.9, 0.0, (-17.6, -90.5, 35.2, -51.8, 5.1, -35.0, -51.7)),
     ("拿料提起", 0.135, -22.9, 0.0, (-32.3, -84.5, 30.1, -64.6, -6.4, -35.0, -63.5)),
-    ("运输姿态", 0.400, -22.9, 0.00, (-42.4, -22.1, 125.0, -122.1, -133.4, -29.1, 5.3)),
+    # same carton position as first taught, cup turned 180 deg: J5 moves 41 deg from the pick instead of 127
+    ("运输姿态", 0.400, -22.9, 0.00, (-29.6, -31.8, 118.7, -122.0, 34.7, 35.4, 4.2)),
     ("放置提起", 0.135, -22.9, 0.0, (-32.3, -84.5, 30.1, -64.6, -6.4, -35.0, -63.5)),
     ("放置准备", 0.020, -22.9, 0.00, (-28.7, -90.3, 50.7, -90.0, 90.1, -39.3, 5.9)),
     ("放置预备", 0.020, -22.9, 0.00, (-2.8, -99.2, 59.8, -58.7, 98.5, -30.5, 11.2)),
@@ -126,9 +127,13 @@ PLACE_STOP = "park_west_1"  # where the built-in place poses were taught
 
 
 class LayerPoses(dict):
-    """{park name: [pose tuple, ...]}; ``cartons``: {park name: {"centre", "size", "bottom"}} (world, m)."""
+    """{park name: [pose tuple, ...]}; ``cartons``: {park name: {"centre", "size", "bottom"}} (world, m).
+
+    ``travel``: {pose name: pose tuple}, the layer's own 运输姿态 / 复位姿态 where the taught ones drive too low.
+    """
 
     cartons = None
+    travel = None
 
 
 def load_layer(path):
@@ -143,6 +148,8 @@ def load_layer(path):
         data = yaml.safe_load(handle) or {}
     out = LayerPoses()
     out.cartons = {}
+    out.travel = {name: (name, float(v[0]), float(v[1]), float(v[2]), tuple(float(a) for a in v[3:]))
+                  for name, v in (data.get("travel") or {}).items()}
     for slot in data.get("slots", []):
         poses = []
         for name, values in slot["poses"].items():
@@ -202,6 +209,8 @@ def _translation(x, y, z):
 def poses_at(stop, layer=None):
     """The poses of a stop: [(pose tuple, world-fixed?)], and a note on where they come from."""
     by_name = {p[0]: p for p in POSES}
+    if layer is not None:
+        by_name.update(getattr(layer, "travel", None) or {})  # held while driving past this layer's stack
     if stop == PICK_STOP:
         # standby -> pick -> carry; the carry pose is held while driving to the park
         seq = [by_name["待机姿态"]] + [by_name[n] for n in PICK] + [by_name["运输姿态"]]

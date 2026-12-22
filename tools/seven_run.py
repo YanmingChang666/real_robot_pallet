@@ -19,7 +19,7 @@ first failure and prints the --start to resume from.
     tools/seven_run.sh --start 2-1                  # from layer 2, carton 1
     tools/seven_run.sh --layers 1 --done-topic /arm_done
     tools/seven_run.sh --plan src/wheel_robot_stack/config/seven_v2_place_poses.yaml   # the v2 layout
-    tools/seven_run.sh --plan src/wheel_robot_stack/config/seven_v3_place_poses.yaml --layers 1-9   # v3: 5 per layer, west + far stops
+    tools/seven_run.sh --plan src/wheel_robot_stack/config/seven_v3_place_poses.yaml --layers 1-8   # v3: 5 per layer, west + far stops, 8 layers
 
 Run no other retarget_stack at the same time (it would answer the same arrival
 with the wrong layer's joints).

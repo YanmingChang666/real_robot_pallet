@@ -57,11 +57,27 @@ chassis, passed through by retarget_stack as taught):
   复位升高 (reset_raise): the reset arm at the hover lift, after 放置回收, so the
      lift only comes down (复位姿态) with the arm folded.
 
+The chassis also drives past that stack with the poses it holds on the way, so from
+layer 4 up each layer has its own 运输姿态 and 复位姿态 (TRAVEL, "travel" in the YAML;
+retarget_stack puts them in place of the taught ones). They are checked for v3's
+stops and routes only, with tools/pallet_sim.
+
 The carry lift of a raised set is the lowest from CARRY_LIFT + 0.3 m per set up that
 keeps the carried carton ARRIVE_CLEARANCE above every carton already down along
 transport -> (raise) -> carry -> hover (joints interpolated linearly; the carton
 modelled as a 0.4 x 0.4 x 0.1 m box under the cup). The arm links themselves are not
 checked: run the state files through pose_check before the robot.
+
+The transport pose holds the carton on the chassis' left, so on the way in it
+swings over the column on that side. When a layer fails the check in placing
+order, each group (strip, block) is tried reversed and the first order where every
+carton passes is kept. A layer that still fails is not written, nor any above it.
+With v3 that gives 8 layers. The YAML's layer 8 has the strip near -> far, from before
+layer 8 had its own carry pose; planned again it goes far -> near like the others (both
+are clear in tools/pallet_sim). On layer 9 the
+lift is at LIFT_MAX and three cartons have a full-height column on their left (the
+arm cannot hold the carton higher beside the chassis: the IK runs out of joint
+margin a few cm up or sideways).
     tools/pose_check.sh retarget_out/seven/L1_03_*.yaml --view
 """
 
@@ -102,6 +118,10 @@ LIFT_MAX = 0.68  # 2 cm under linear_Link's URDF limit (0.70)
 ARRIVE_CLEARANCE = 0.03  # carried carton above the cartons already down, on the way in (m)
 RAISE_NAME, RESET_RAISE_NAME = "放置升高", "复位升高"
 TRANSPORT_NAME, RESET_NAME = "运输姿态", "复位姿态"
+# layer: (lift carrying a carton to the stop, lift driving back empty), m; the taught poses' other joints
+TRAVEL = {4: (0.50, 0.02), 5: (0.50, 0.10), 6: (0.55, 0.20), 7: (0.65, 0.30), 8: (LIFT_MAX, 0.40)}
+# layer 8 needs more than the lift has: waist upright and the carton 8 cm higher on the arm, cup level (deg)
+TRAVEL_HIGH_ARM = {8: (0.0, 0.0, -36.2, -45.0, 124.1, -127.1, 24.9, 13.6, 0.5)}
 
 
 LAYOUTS = {"v1": "seven", "v2": "seven_v2", "v3": "seven_v3"}  # layout -> file prefix
@@ -142,6 +162,20 @@ def pattern(rotation_deg, layout="v1"):
     c, s = round(math.cos(a)), round(math.sin(a))
     turned = rotation_deg % 180 != 0
     return [(n, (round(c * x - s * y, 4), round(s * x + c * y, 4)), r != turned) for n, (x, y), r in cells]
+
+
+def group_orders(cells):
+    """``cells`` as given, then with each group (name prefix before "_": strip, block) reversed, then both."""
+    groups = []
+    for cell in cells:
+        if groups and groups[-1][0] == cell[0].split("_")[0]:
+            groups[-1][1].append(cell)
+        else:
+            groups.append((cell[0].split("_")[0], [cell]))
+    out = []
+    for mask in range(1 << len(groups)):
+        out.append([c for k, (_name, members) in enumerate(groups) for c in (members[::-1] if mask >> k & 1 else members)])
+    return out
 
 
 def size_of(rotated):
@@ -290,16 +324,35 @@ def clearance_along(planner, path, chassis, boxes, steps=20):
     return worst
 
 
+def travel_poses(layer):
+    """{pose name: [lift m, waist pitch, waist yaw, J1..J7 deg]} to drive with at this layer; {} = as taught."""
+    if layer not in TRAVEL:
+        return {}
+    by_name = {p[0]: p for p in POSES}
+    out = {}
+    for name, lift in zip((TRANSPORT_NAME, RESET_NAME), TRAVEL[layer]):
+        p = by_name[name]
+        out[name] = [lift, p[2], p[3], *p[4]]
+    if layer in TRAVEL_HIGH_ARM:
+        out[TRANSPORT_NAME][1:] = TRAVEL_HIGH_ARM[layer]
+    return out
+
+
+def travel_pose(layer, name):
+    """The pose tuple held at this layer: its own, or the taught one."""
+    v = travel_poses(layer).get(name)
+    return (name, v[0], v[1], v[2], tuple(v[3:])) if v else {p[0]: p for p in POSES}[name]
+
+
 def plan_arrival(planner, r, before):
     """Carry lift, the extra poses and the carton's clearance for coming in over the cartons ``before``."""
-    by_name = {p[0]: p for p in POSES}
-    transport = joints_of(by_name[TRANSPORT_NAME])
+    transport = joints_of(travel_pose(r["layer"], TRANSPORT_NAME))
     carry_arm = planner.p.example[base.CARRY]
     chassis = chassis_transform(*r["park_pose"])
     boxes = placed_boxes(before, planner.ring.place_z - CARTON[2])
     rise = (r["layer"] - 1) // SET_LAYERS * SET_RISE
     first = round(min(ring8.CARRY_LIFT + rise, LIFT_MAX), 3)
-    candidates = [first] if not rise else sorted({first, *np.round(np.arange(first, LIFT_MAX + 1e-9, 0.05), 3), LIFT_MAX})
+    candidates = [first] if not rise else sorted({first, LIFT_MAX, *(round(float(v), 3) for v in np.arange(first, LIFT_MAX + 1e-9, 0.05))})
     best = None
     for lift in candidates:
         carry = ring8.with_torso(carry_arm, lift, 0.0)
@@ -309,7 +362,7 @@ def plan_arrival(planner, r, before):
         best = {"carry_lift": lift, "carry": carry, "raise": raise_q, "clearance": gap}
         if not rise or gap >= ARRIVE_CLEARANCE:
             break
-    reset = joints_of(by_name[RESET_NAME])
+    reset = joints_of(travel_pose(r["layer"], RESET_NAME))
     best["reset_raise"] = dict(reset, linear_Link=r["hover"]["linear_Link"]) if rise else None
     best["ok"] = not rise or best["clearance"] >= ARRIVE_CLEARANCE
     return best
@@ -363,22 +416,41 @@ def main():
 
     rotations = [args.rotation] if args.rotation >= 0 else [0, 90, 180, 270]
     best = None
+    def plan_layer(cells, layer):
+        rows = []
+        for n, c, rotated in cells:
+            rows.append(planner.plan_box(n, c, rotated, layer, [x["park"] for x in rows if x["ok"]]))
+        # a stop used twice: move one of its cartons to a free stop if it has one
+        for park in {x["park"] for x in rows if x["ok"]}:
+            sharing = [i for i, x in enumerate(rows) if x["ok"] and x["park"] == park]
+            for i in sharing[:-1] if len(sharing) > 1 else []:
+                taken = {x["park"] for j, x in enumerate(rows) if x["ok"] and j != i}
+                n, c, rotated = cells[i]
+                alt = planner._plan_box(n, c, rotated, layer, taken)
+                if alt["ok"]:
+                    rows[i] = alt
+        return rows
+
+    def with_arrivals(rows, below):
+        for i, r in enumerate(rows):
+            r["arrival"] = plan_arrival(planner, r, below + [x for x in rows[:i] if x["ok"]]) if r["ok"] else None
+        return all(r["arrival"]["ok"] for r in rows if r["ok"])
+
     for rot in rotations:
         layers = []
         for layer in range(1, args.layers + 1):
             r = rot if (layer % 2 or not args.interlock) else (rot + 90) % 360
-            rows = []
-            for n, c, rotated in pattern(r, args.layout):
-                rows.append(planner.plan_box(n, c, rotated, layer, [x["park"] for x in rows if x["ok"]]))
-            # a stop used twice: move one of its cartons to a free stop if it has one
-            for park in {x["park"] for x in rows if x["ok"]}:
-                sharing = [i for i, x in enumerate(rows) if x["ok"] and x["park"] == park]
-                for i in sharing[:-1] if len(sharing) > 1 else []:
-                    taken = {x["park"] for j, x in enumerate(rows) if x["ok"] and j != i}
-                    n, c, rotated = pattern(r, args.layout)[i]
-                    alt = planner._plan_box(n, c, rotated, layer, taken)
-                    if alt["ok"]:
-                        rows[i] = alt
+            below = [x for _r, rows in layers for x in rows if x["ok"]]
+            base_cells = pattern(r, args.layout)
+            rows = plan_layer(base_cells, layer)
+            if not with_arrivals(rows, below):
+                for cells in group_orders(base_cells)[1:]:
+                    alt = plan_layer(cells, layer)
+                    if all(x["ok"] for x in alt) and with_arrivals(alt, below):
+                        print(f"layer {layer}: placing order {' -> '.join(c[0] for c in cells)} "
+                              "(the carton comes in clear of the stack)", flush=True)
+                        rows = alt
+                        break
             layers.append((r, rows))
         total = score([row for _r, rows in layers for row in rows])
         print(f"layer-1 rotation {rot:3d}: {total[0]} unsolved, deepest place pitch {total[1]:.1f} deg", flush=True)
@@ -388,13 +460,15 @@ def main():
     print(f"\nusing layer-1 rotation {rot} deg (strip along the "
           f"{ {0: '-y (near)', 90: '+x (east)', 180: '+y (far)', 270: '-x (west)'}[rot]} edge)\n")
 
-    out, below = [], []
+    out, below, unsafe = [], [], []
     arrival_ok = True
     for (r_deg, rows) in layers:
         turns = turn_clearance(rows, below)
-        arrivals = [plan_arrival(planner, r, below + [x for x in rows[:i] if x["ok"]]) if r["ok"] else None
-                    for i, r in enumerate(rows)]
-        arrival_ok = arrival_ok and all(a["ok"] for a in arrivals if a)
+        arrivals = [r.get("arrival") for r in rows]
+        layer_ok = all(a["ok"] for a in arrivals if a)
+        arrival_ok = arrival_ok and layer_ok
+        if not layer_ok or unsafe:
+            unsafe.append(rows[0]["layer"])  # and every layer above it: they stand on this one
         print(f"layer {rows[0]['layer']} (pattern turned {r_deg} deg)")
         print("  box      park           centre (x, y)    size     ahead   left   lift  hover/place pitch  margin  drift  turn"
               "      carry lift  carton clear")
@@ -417,7 +491,7 @@ def main():
             print(f"  note: more than one carton from {', '.join(shared)}")
         print()
         for i, (r, arr) in enumerate(zip(rows, arrivals)):
-            if not r["ok"]:
+            if not r["ok"] or r["layer"] in unsafe:
                 continue
             poses = {}
             if arr["raise"]:
@@ -445,16 +519,20 @@ def main():
         shape = f"{V3_CARTONS} per layer (v3): strip of 3 + the packed block's far pair, from {'/'.join(p + '*' for p in stop_prefixes)} only"
     else:
         shape = f"seven per layer ({args.layout}): strip of 3 + 2x2 block" + (" packed" if args.layout == "v2" else "")
+    travel = {layer: travel_poses(layer) for layer in sorted({b["layer"] for b in out}) if layer in TRAVEL}
     Path(args.yaml).write_text(yaml.safe_dump(
         {"pattern": shape + ", " + ("turned 90 deg on even layers" if args.interlock else "same on every layer (column stack)"),
-         "layout": args.layout, "layer1_rotation_deg": rot, "boxes": out}, allow_unicode=True, sort_keys=False))
+         "layout": args.layout, "layer1_rotation_deg": rot,
+         **({"travel": travel} if travel else {}), "boxes": out}, allow_unicode=True, sort_keys=False))
+    if unsafe:
+        print(f"NOT written: layer(s) {', '.join(map(str, unsafe))}: the carried carton comes in too low over the stack")
     print(f"wrote {args.yaml}")
     # one file per layer in plan_layer1_places' format (park -> poses), for retarget_stack --layer
     for layer in sorted({b["layer"] for b in out}):
         path = Path(args.yaml).with_name(f"{prefix}_layer{layer}_place_poses.yaml")
         slots = [{"slot": b["order"], "name": b["name"], "park": b["park"], "dock": b["dock"], "carton": b["carton"],
                   "torso": b["torso"], "poses": b["poses"]} for b in out if b["layer"] == layer]
-        path.write_text(yaml.safe_dump({"layer": layer, "slots": slots}, allow_unicode=True, sort_keys=False))
+        path.write_text(yaml.safe_dump({"layer": layer, **({"travel": travel[layer]} if layer in travel else {}), "slots": slots}, allow_unicode=True, sort_keys=False))
         print(f"wrote {path}")
     if args.states:
         write_states(args.states, out)
@@ -463,13 +541,10 @@ def main():
 
 def write_states(folder, boxes):
     """One pose_check state file per carton: the chassis at its stop, the cartons down before it, the target."""
-    by_name = {p[0]: p for p in POSES}
     names = ["linear_Link", "waist_pitch_Link", "waist_yaw_Link"] + ARM
     Path(folder).mkdir(parents=True, exist_ok=True)
     for old in Path(folder).glob("L*_*.yaml"):
         old.unlink()
-    reset = by_name["复位姿态"]
-
     def carton(b):
         return {"name": f"L{b['layer']} {b['name']}", "centre": b["carton"]["centre"], "size": b["carton"]["size"],
                 "bottom": b["carton"]["bottom_z_above_riser"]}
@@ -477,6 +552,7 @@ def write_states(folder, boxes):
     for i, b in enumerate(boxes):
         d = b["dock"]
         base_txt = f"{d['x']},{d['y']},{d['yaw_deg']}"
+        reset = travel_pose(b["layer"], RESET_NAME)
         seq = list(b["poses"].items()) + [("复位姿态", [reset[1], reset[2], reset[3], *reset[4]])]
         states = []
         for n, v in seq:

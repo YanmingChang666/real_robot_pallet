@@ -86,24 +86,40 @@ elif result["event"] != "arrived":
 
 ### 命名点位
 
-v1 和 v2 地图上这些点相同：
+v1 和 v2 地图上的点位相同。下表数字来自
+`maps/wheel_robot_floor_tags_1x1*.json` 的 `cell.stops`（米；偏航角由弧度换算）：
 
 | 点位 | x (m) | y (m) | yaw (°) |
 |---|---:|---:|---:|
-| `pickup` | 0.054 | -1.600 | 0 |
-| `park_west_1` | -1.075 | 0.370 | 0 |
-| `park_west_9` | -1.075 | 0.000 | 0 |
-| `park_west_5` | -1.075 | -0.370 | 0 |
-| `park_east_4` | 1.093 | 0.370 | 180 |
-| `park_east_10` | 1.093 | 0.000 | 180 |
-| `park_east_8` | 1.093 | -0.370 | 180 |
-| `park_far_2` | -0.160 | 1.032 | -90 |
-| `park_far_3` | 0.160 | 1.032 | -90 |
-| `park_near_6` | -0.160 | -1.032 | 90 |
-| `park_near_11` | 0.000 | -1.032 | 90 |
-| `park_near_7` | 0.160 | -1.032 | 90 |
+| `pickup` | 0.054 | -1.6 | 0 |
+| `park_west_1` | -1.075 | 0.37 | 0 |
+| `park_west_9` | -1.075 | 0.0 | 0 |
+| `park_west_5` | -1.075 | -0.37 | 0 |
+| `park_east_4` | 1.0925 | 0.37 | 180 |
+| `park_east_10` | 1.0925 | 0.0 | 180 |
+| `park_east_8` | 1.0925 | -0.37 | 180 |
+| `park_far_2` | -0.16 | 1.0325 | -90 |
+| `park_far_3` | 0.16 | 1.0325 | -90 |
+| `park_near_6` | -0.16 | -1.0325 | 90 |
+| `park_near_11` | 0.0 | -1.0325 | 90 |
+| `park_near_7` | 0.16 | -1.0325 | 90 |
 
-地图文件（`maps/wheel_robot_floor_tags_1x1*.json` 里的 `cell.stops`）才是准的。
+v3 码垛每一层放置都用其中五个点，点名相同。
+第一层是 [`seven_v3_layer1_place_poses.yaml`](../src/wheel_robot_stack/config/seven_v3_layer1_place_poses.yaml)。
+发送 `park` 名字。槽位名不是导航目标。
+
+| 槽位 | 槽位名 | 发送 | x (m) | y (m) | yaw (°) |
+|---:|---|---|---:|---:|---:|
+| 1 | `strip_far` | `park_west_1` | -1.075 | 0.37 | 0 |
+| 2 | `strip_mid` | `park_west_9` | -1.075 | 0.0 | 0 |
+| 3 | `strip_near` | `park_west_5` | -1.075 | -0.37 | 0 |
+| 4 | `block_far_in` | `park_far_2` | -0.16 | 1.0325 | -90 |
+| 5 | `block_far_out` | `park_far_3` | 0.16 | 1.0325 | -90 |
+
+取料仍是 `pickup`。该文件里没有它。东侧和近端点位仍在地图上；这个计划不会开过去。
+YAML 里的 `dock` 是机械臂示教时的底盘位姿，与地图点位一致。
+
+导航实际开到哪里，以地图文件为准。
 列出当前地图的点位：
 
 ```bash
@@ -274,8 +290,14 @@ rejected
 6. 超时后，把你的 id 发到 `/apriltag/nav_cancel`，并短暂等待 `cancelled`。
 7. 只有 `arrived` 之后才把控制交给机械臂。`retarget_stack` 自己已经在听 `arrived`。
 
-`tools/seven_run.py` 是第 1–7 步的完整例子。它执行纸箱码垛计划，
-把每次到达与 `retarget_stack` 和机械臂配合起来。
+`tools/seven_run.py` 是第 1–7 步的完整例子。v3 布局这样跑：
+
+```bash
+tools/seven_run.sh --plan src/wheel_robot_stack/config/seven_v3_place_poses.yaml --layers 1-9
+```
+
+每个纸箱先去 `pickup`，再去 `seven_v3_layer<N>_place_poses.yaml` 里该槽位的 `park`。
+第一层的五个点位见 §3。每次到达与 `retarget_stack` 和机械臂配合。
 
 ## 10. 源文件
 
@@ -286,3 +308,4 @@ rejected
 | `src/wheel_robot_apriltag/wheel_robot_apriltag/tile_map.py` | 目标解析、点位、地砖、路径规划。 |
 | `tools/nav_client.py` | 客户端库和命令行。 |
 | `tools/real_run.sh` | 启动、`goto`、`cancel`、`stop`、`url`。 |
+| `src/wheel_robot_stack/config/seven_v3_layer1_place_poses.yaml` | v3 第一层：槽位名、要发送的 `park`，以及机械臂示教时的停靠位姿。 |

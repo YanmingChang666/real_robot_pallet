@@ -15,6 +15,26 @@ def wrap(angle):
     return math.atan2(math.sin(angle), math.cos(angle))
 
 
+# Final-approach braking. The cruise law (smooth_drive.travel_twist) already
+# brakes on a profile that accounts for the command lag; the final positioning
+# below used a fixed speed cap and a proportional yaw rate with no lag model, so
+# it stepped past the tight tolerance and reversed (overshoot, then hunting).
+# These let the final slide and yaw ease in on the same lag-aware profile.
+FINAL_LAG = 0.25        # s, command -> chassis reaction (matches brake_lag)
+FINAL_DECEL = 0.20      # m/s^2, planned below the chassis' own ~0.25 so it stops short
+FINAL_YAW_DECEL = 1.2   # rad/s^2, yaw braking
+FINAL_V_MAX = 0.22      # m/s, cap on the final slide (unchanged from the old cap)
+FINAL_W_MAX = 1.1       # rad/s, cap on the final yaw (unchanged from the old cap)
+
+
+def _stop_speed(distance, accel, lag, v_end=0.0):
+    """Highest speed that still brakes to ``v_end`` within ``distance`` given a
+    reaction ``lag``. Mirrors smooth_drive.stop_speed (kept local so motion.py
+    has no import cycle with smooth_drive). Returns ``v_end`` at distance 0."""
+    d = max(0.0, distance) + v_end * lag
+    return accel * (-lag + math.sqrt(lag * lag + (2.0 * accel * d + v_end * v_end) / (accel * accel)))
+
+
 def direction_gap(commanded, measured, min_speed=0.04):
     """Signed angle (rad) from the commanded to the measured planar velocity.
 
@@ -29,12 +49,11 @@ def direction_gap(commanded, measured, min_speed=0.04):
 
 
 def _final_yaw_rate(error):
-    """Brisk when the heading is still far, then taper so the last part stops cleanly."""
-    magnitude = abs(error)
-    if magnitude < 0.40:
-        rate = 1.5 * magnitude
-    else:
-        rate = min(1.1, 0.55 + 0.45 * magnitude)
+    """Lag-aware yaw brake: the fastest rate that still stops within the
+    remaining heading error given the command lag, so the heading eases in and
+    does not overshoot and reverse. Replaces the old proportional law, which
+    had no lag model and hunted around the tight final tolerance."""
+    rate = min(FINAL_W_MAX, _stop_speed(abs(error), FINAL_YAW_DECEL, FINAL_LAG))
     return math.copysign(rate, error)
 
 
@@ -91,18 +110,21 @@ def finish_step(pose, goal, phase, pos_tol=0.04, yaw_tol=0.05):
     """
     distance = math.hypot(goal[0] - pose[0], goal[1] - pose[1])
     error_yaw = wrap(goal[2] - pose[2])
+    # Lag-aware slide cap: eases to 0 as the point is reached instead of a fixed
+    # creep that steps over the tolerance (overshoot). Was fixed 0.22 / 0.16.
+    cap = min(FINAL_V_MAX, _stop_speed(distance, FINAL_DECEL, FINAL_LAG))
     if phase == "yaw":
         if abs(error_yaw) <= yaw_tol:
             if distance <= pos_tol:
                 return 0.0, 0.0, 0.0, "done"
-            forward, lateral = _slide(pose, goal, 0.16, pos_tol)
+            forward, lateral = _slide(pose, goal, cap, pos_tol)
             return forward, lateral, 0.0, "slide"
         return 0.0, 0.0, _final_yaw_rate(error_yaw), "yaw"
     if distance <= pos_tol and abs(error_yaw) <= yaw_tol:
         return 0.0, 0.0, 0.0, "done"
     if distance <= pos_tol:
         return 0.0, 0.0, _final_yaw_rate(error_yaw), "yaw"
-    forward, lateral = _slide(pose, goal, 0.22, pos_tol)
+    forward, lateral = _slide(pose, goal, cap, pos_tol)
     return forward, lateral, 0.0, "slide"
 
 

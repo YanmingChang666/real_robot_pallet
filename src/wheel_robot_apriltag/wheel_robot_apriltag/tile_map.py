@@ -185,6 +185,11 @@ class TileMap:
         self.wheel_contact = 0.05  # m, tire contact (any steer angle) around the wheel centre
         self.sheet_margin = 0.03  # m kept between that contact and a sheet edge
         self.avoid_sheets = True
+        # A wheel inside sheet_margin but not on the paper costs up to this share of one on it.
+        # Not the full price: the lanes between the sheets leave 1.5-2 cm a side, and then
+        # looked as bad as driving on the paper itself.
+        self.near_paper = 0.15
+        self.corner_cost = 0.50  # m-equivalent per route corner: few, long legs
         # Metres-equivalent per metre driven with no floor tag in view (score); 0 turns it off.
         self.blind_cost = 5.0
 
@@ -292,10 +297,12 @@ class TileMap:
     def exposure(self, start, plan, step=0.01):
         """Wheel travel on paper along ``plan`` from ``start``.
 
-        ``{"metres": float, "turn_metres": float, "sheets": [ids], "tracks": [((x0, y0), (x1, y1), sheet_id)]}``,
-        ``tracks`` being the stretches of wheel path that are on paper.
+        ``{"metres": float, "turn_metres": float, "near_metres": float, "sheets": [ids],
+        "tracks": [((x0, y0), (x1, y1), sheet_id)]}``, ``tracks`` being the stretches of wheel
+        path where the tire touches paper. ``near_metres``: off the paper but inside
+        ``sheet_margin``, each metre weighted 0 (at the margin) to 1 (at the sheet edge).
         """
-        reach = self.wheel_contact + self.sheet_margin
+        reach = self.wheel_contact
         samples = []  # (wheel xy (4, 2), metres per wheel, turning)
 
         def translate(a, b, yaw):
@@ -323,7 +330,7 @@ class TileMap:
                 samples.append(None)
                 here = point
         turn(here, heading, plan.goal_yaw)
-        metres = turn_metres = 0.0
+        metres = turn_metres = near_metres = 0.0
         touched = set()
         tracks = []
         open_track = [None] * len(self.wheel_offsets)
@@ -339,6 +346,8 @@ class TileMap:
             for w in range(len(points)):
                 k = int(np.argmin(d[w])) if d.shape[1] else -1
                 on = k >= 0 and d[w, k] < reach
+                if k >= 0 and not on and self.sheet_margin > 0.0:
+                    near_metres += metres_each * max(0.0, 1.0 - (d[w, k] - reach) / self.sheet_margin)
                 if on:
                     sheet = self.sheet_ids[k]
                     touched.add(sheet)
@@ -356,7 +365,8 @@ class TileMap:
                 elif open_track[w]:
                     tracks.append(open_track[w])
                     open_track[w] = None
-        return {"metres": metres, "turn_metres": turn_metres, "sheets": sorted(touched), "tracks": tracks}
+        return {"metres": metres, "turn_metres": turn_metres, "near_metres": near_metres,
+                "sheets": sorted(touched), "tracks": tracks}
 
     # -- routes --------------------------------------------------------------------------
 
@@ -443,12 +453,19 @@ class TileMap:
                 f"with {turn_margin * 100:.1f} cm to spare"
             )
         for option in options:
+            self._merge_shifts(start, option)
             option.exposure = self.exposure(start, option)
         return min(options, key=lambda p: self.score(start, p))
 
-    def score(self, start, plan, turn_cost=0.15, paper_cost=10.0):
-        """Metres-equivalent: drive + 0.15 per radian turned + 10 per metre of wheel on paper
-        + ``blind_cost`` per metre driven with no floor tag in view of either camera."""
+    def score(self, start, plan, turn_cost=0.6, paper_cost=10.0):
+        """Metres-equivalent: drive + 0.6 per radian turned + 10 per metre of wheel on paper
+        (``near_paper`` of that beside it) + ``corner_cost`` per corner + ``blind_cost`` per metre driven with no floor tag in view of either camera.
+
+        turn_cost was 0.15, which made a 90 deg reorientation cost only ~0.24 m,
+        so a sideways (heading 90) route that saved a little paper/blind driving
+        would win and then yaw in place at the goal. At 0.6 a needless 90 deg
+        pivot costs ~0.94 m, so a route that already holds the goal heading is
+        preferred unless another heading genuinely saves distance/paper/blind."""
         length = _length([(start[0], start[1])] + plan.waypoints)
         turned = 0.0
         heading = start[2]
@@ -458,9 +475,15 @@ class TileMap:
         turned += abs(wrap(plan.goal_yaw - heading))
         paper = 0.0
         if self.avoid_sheets and plan.exposure:
-            paper = plan.exposure["metres"] + plan.exposure["turn_metres"]
+            paper = plan.exposure["metres"] + plan.exposure["turn_metres"] + self.near_paper * plan.exposure["near_metres"]
         blind = self.blind_metres(start, plan) if self.blind_cost > 0 else 0.0
-        return length + turn_cost * turned + paper_cost * paper + self.blind_cost * blind
+        corners = 0
+        here = (start[0], start[1])
+        for _yaw, points in plan.segments:
+            path = _corners([here] + list(points))
+            corners += sum(1 for a, b, c in zip(path, path[1:], path[2:]) if _bend(a, b, c) > SHIFT_BEND)
+            here = points[-1] if points else here
+        return length + turn_cost * turned + paper_cost * paper + self.corner_cost * corners + self.blind_cost * blind
 
     def tags_in_view(self, pose, max_distance=2.6, min_pixels=20.0, min_elevation_deg=15.0):
         """Floor tags the head D435 (torso at zero) or the chassis front camera can read at ``pose``.
@@ -555,11 +578,80 @@ class TileMap:
             if self.turn_clearance(px, py, yaw_a, yaw_b) >= turn_margin:
                 yield (px, py)
 
+    def _lanes(self, yaw, axis):
+        """Chassis centre lines (world x for axis 0, y for 1) with every wheel clear of the sheets:
+        midway between two neighbouring columns / rows, or astride one."""
+        if not self.avoid_sheets or not len(self.sheets) or abs(math.sin(2.0 * yaw)) > 0.1:
+            return []
+        c, s = math.cos(yaw), math.sin(yaw)
+        offsets = np.abs((self.wheel_offsets @ np.array([[c, -s], [s, c]]).T)[:, axis])
+        outer, inner = float(offsets.max()) + self.wheel_contact, float(offsets.min()) - self.wheel_contact
+        bands = sorted({(round(float(r[axis]), 3), round(float(r[axis + 2]), 3)) for r in self.sheets})
+        lanes = [(a[1] + b[0]) / 2.0 for a, b in zip(bands, bands[1:]) if b[0] - a[1] >= 2.0 * outer]
+        lanes += [(lo + hi) / 2.0 for lo, hi in bands if hi - lo <= 2.0 * inner]
+        return [round(v, 4) for v in lanes]
+
+    def _merge_shifts(self, start, plan):
+        """Fold a sideways shift of a few cm (from a lane to a stop's line) into the long leg beside it.
+
+        As two corners it stops and re-steers the chassis twice for 2 cm; the drive law takes
+        it up as cross-track error while it rolls. A point stays in the route where the
+        shift has to wait until the wheels are past a sheet.
+        """
+        here = (start[0], start[1])
+        for index, (yaw, points) in enumerate(plan.segments):
+            path = [here] + list(points)
+            here = path[-1]
+            i = 0
+            while i + 1 < len(path):
+                a, b = path[i], path[i + 1]
+                if math.dist(a, b) > SHIFT_MAX or len(path) < 3:
+                    i += 1
+                    continue
+                before = path[i - 1] if i > 0 else a
+                after = path[i + 2] if i + 2 < len(path) else b
+                axis = 1 if abs(b[0] - a[0]) > abs(b[1] - a[1]) else 0  # the long legs run along this
+                straight = all(abs(q[1 - axis] - p[1 - axis]) < 1e-6 for p, q in ((before, a), (b, after)))
+                total = after[axis] - before[axis]
+                if not straight or (a[axis] - before[axis]) * total < 0 or (after[axis] - b[axis]) * total < 0:
+                    i += 1
+                    continue
+                # Where to start the shift: at once (no extra point) or 5, 10 ... cm along.
+                # The drive law starts a corner lead early and closes the error over SHIFT_RUN.
+                best = None
+                side = 1 - axis
+                sign, length = math.copysign(1.0, total), abs(total)
+                for k in range(int(length / 0.05)):
+                    at = 0.05 * k
+                    begin = max(0.0, at - 0.08)
+                    trial = [before] if begin > 0.0 else []
+                    for run in [0.03 * n for n in range(20)] + [length]:
+                        if begin + run > length:
+                            break
+                        left = math.exp(-run / SHIFT_RUN)
+                        q = [0.0, 0.0]
+                        q[axis] = before[axis] + sign * (begin + run)
+                        q[side] = after[side] + (before[side] - after[side]) * left
+                        trial.append(tuple(q))
+                    trial.append(after)
+                    report = self.exposure((*before, yaw), Plan([(yaw, trial)], yaw))
+                    cost = report["metres"] + self.near_paper * report["near_metres"]
+                    if best is None or cost < best[0] - 1e-3:
+                        middle = [0.0, 0.0]
+                        middle[axis], middle[side] = before[axis] + sign * at, before[side]
+                        best = (cost, [tuple(middle)] if k else [])
+                if best is None:
+                    i += 1
+                    continue
+                path = path[: max(i - 1, 0)] + [before] + best[1] + [after] + path[i + 3:]
+                i += 1
+            plan.segments[index] = (yaw, path[1:])
+
     def _grid_route(self, start, target, yaw, margin, hard, resolution):
         # Grid lines every ``resolution`` plus one through the start and one
         # through the target, so both are exact nodes and no leg is a stub.
-        xs = _axis_lines(self.floor[0], self.floor[2], resolution, (start[0], target[0]))
-        ys = _axis_lines(self.floor[1], self.floor[3], resolution, (start[1], target[1]))
+        xs = _axis_lines(self.floor[0], self.floor[2], resolution, (start[0], target[0]), self._lanes(yaw, 0))
+        ys = _axis_lines(self.floor[1], self.floor[3], resolution, (start[1], target[1]), self._lanes(yaw, 1))
         si, sj = xs.index(start[0]), ys.index(start[1])
         ti, tj = xs.index(target[0]), ys.index(target[1])
         cost_cache = {}
@@ -588,7 +680,9 @@ class TileMap:
                             cost += 8.0 + 20.0 * (hard - floor_gap)
                         if paper:
                             wheels = offsets + np.array((xs[i], ys[j]))
-                            on = int(np.count_nonzero(self._sheet_distance(wheels).min(axis=1) < reach))
+                            gap_to_paper = self._sheet_distance(wheels).min(axis=1)
+                            near = np.clip((reach - gap_to_paper) / max(self.sheet_margin, 1e-6), 0.0, 1.0)
+                            on = float(np.where(gap_to_paper < self.wheel_contact, 1.0, self.near_paper * near).sum())
                             cost *= 1.0 + paper_weight * on
                         cost_cache[key] = cost
             return cost_cache[key]
@@ -596,7 +690,7 @@ class TileMap:
         if node_cost(ti, tj) is None:
             raise NoRoute("the goal is blocked at this heading")
         moves = ((1, 0), (-1, 0), (0, 1), (0, -1))
-        turn_cost = 0.30  # metres-equivalent per corner: prefer few, long legs
+        turn_cost = self.corner_cost
         best = {(si, sj, -1): 0.0}
         parent = {}
         heap = [(0.0, si, sj, -1)]
@@ -635,11 +729,23 @@ class TileMap:
         return points[1:] if len(points) > 1 else [(target[0], target[1])]
 
 
-def _axis_lines(lo, hi, step, keep):
-    """Sorted grid coordinates in ``[lo, hi]``: every ``step``, plus each value in ``keep``.
+SHIFT_MAX = 0.04  # m; a sideways step this short is taken up while driving, not as a corner
+SHIFT_RUN = 0.15  # m; travel over which the drive law closes 63 % of it (cruise speed / cross_track_gain)
+SHIFT_BEND = math.radians(30.0)  # less than this is no corner to re-steer for
 
-    Regular lines within 1 cm of a kept value are dropped, so no step is tiny.
+
+def _bend(a, b, c):
+    """Change of direction at ``b`` (rad)."""
+    return abs(wrap(math.atan2(c[1] - b[1], c[0] - b[0]) - math.atan2(b[1] - a[1], b[0] - a[0])))
+
+
+def _axis_lines(lo, hi, step, keep, lanes=()):
+    """Sorted grid coordinates in ``[lo, hi]``: every ``step``, plus each value in ``keep`` and ``lanes``.
+
+    Regular lines within 1 cm of a kept value are dropped, so no step is tiny; so are
+    lanes that close to a value in ``keep``.
     """
+    keep = tuple(keep) + tuple(v for v in lanes if lo < v < hi and all(abs(v - k) >= 0.01 for k in keep))
     values = [lo + k * step for k in range(int(math.floor((hi - lo) / step + 1e-9)) + 1)]
     values = [v for v in values if all(abs(v - k) >= 0.01 for k in keep)]
     values.extend(keep)

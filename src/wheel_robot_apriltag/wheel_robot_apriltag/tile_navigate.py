@@ -74,8 +74,12 @@ class TileNavigate(AprilTagNavigate):
         self.declare_parameter("leg_pos_tol", 0.03)
         # Pull drift off a leg back while driving (see motion.CROSS_TRACK_GAIN); 0 = old behaviour.
         self.declare_parameter("cross_track_gain", 1.0)
-        self.declare_parameter("final_pos_tol", 0.02)
-        self.declare_parameter("final_yaw_tol", 0.03)
+        # Final arrival tolerances. Kept a touch wider than the tag-fix noise
+        # (~4-8 mm xy, ~1 deg yaw per sample): too tight and a single noisy fix
+        # near the goal re-triggers a slide/yaw correction, so the chassis hunts.
+        # Override per run, e.g. real_run.sh ... -p final_pos_tol:=0.02.
+        self.declare_parameter("final_pos_tol", 0.03)
+        self.declare_parameter("final_yaw_tol", 0.05)
         # Between segments: turn in place only for a heading error above this
         # (rad). Route headings differ by 90 deg; a degree or two is a tag
         # correction, and the slide holds its world axis whatever the heading.

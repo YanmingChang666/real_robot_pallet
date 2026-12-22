@@ -8,3 +8,5 @@ bags/
 snaps/
 retarget_out/
 calib_watch_*/
+docs/
+tools/pallet_sim/
